@@ -9,7 +9,7 @@ namespace lantern {
 static constexpr auto csv_header =
     "time_us,capture_output_fps,encoded_fps,decoded_fps,submitted_fps,sink_render_fps,encode_p50_"
     "ms,encode_p95_ms,encode_p99_ms,decode_p50_ms,decode_p95_ms,decode_p99_ms,input_dispatch_p95_"
-    "ms,submit_interval_p95_ms";
+    "ms,submit_interval_p95_ms,input_channel_rtt_p95_ms,interval_video_loss_pct,video_target_kbps";
 void Engine::status(const std::string& text) {
     if (events_.status)
         events_.status(text);
@@ -108,6 +108,8 @@ void Engine::session(TlsConnection& tls, bool host, Config c, std::string token,
                     tls.send('Q', body);
                 else if (type == 'O' || type == 'A' || type == 'I')
                     media->signal(type, body);
+                else if (type == 'F' && host)
+                    media->apply_network_feedback(body);
                 else if (type == 'S') {
                     if (events_.statistics)
                         events_.statistics("Host:\n" + body + "\n\nClient:\n" +
@@ -138,6 +140,12 @@ void Engine::session(TlsConnection& tls, bool host, Config c, std::string token,
                 }
                 if (t - last_stats > 1000000) {
                     auto raw = media->webrtc_statistics();
+                    if (!host && notified) {
+                        media->probe_input();
+                        auto report = media->network_feedback();
+                        if (!report.empty())
+                            tls.send('F', report);
+                    }
                     if (transport)
                         transport << t << ' ' << raw << std::endl;
                     if (host)

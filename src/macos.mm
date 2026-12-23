@@ -412,6 +412,7 @@ class AppleDecoder {
 @property(nonatomic, strong) NSPopUpButton* hostFPS;
 @property(nonatomic, strong) NSTextField* hostBitrate;
 @property(nonatomic, strong) NSButton* hostAudio;
+@property(nonatomic, strong) NSButton* adaptive;
 @property(nonatomic, strong) NSSlider* bitrateSlider;
 @property(nonatomic, strong) NSTextField* streamStatistics;
 @property(nonatomic, strong) NSPopUpButton* resolution;
@@ -482,8 +483,9 @@ class AppleDecoder {
     c.audio = self.audio.state == NSControlStateValueOn;
     c.gaming = self.gaming.state == NSControlStateValueOn;
     c.overlay = self.overlay.state == NSControlStateValueOn;
-    constexpr int buffers[]{2, 12, 24};
+    constexpr int buffers[]{6, 12, 24};
     c.jitter_ms = buffers[std::clamp<int>(int(self.networkBuffer.indexOfSelectedItem), 0, 2)];
+    c.automatic = self.adaptive.state == NSControlStateValueOn;
     c.validate();
     return c;
 }
@@ -551,6 +553,7 @@ class AppleDecoder {
     [self.window.contentView addSubview:self.code];
     [self button:@"Connect" action:@selector(connect:) x:26 y:492];
     [self button:@"Disconnect" action:@selector(disconnect:) x:190 y:492];
+    [self button:@"Performance preset" action:@selector(performancePreset:) x:367 y:492];
     [self button:@"Forget saved host" action:@selector(forgetSavedHost:) x:625 y:492];
     [self label:@"CONNECTION SETTINGS" x:26 y:343 width:270];
     [self label:@"Resolution" x:26 y:312 width:210];
@@ -558,7 +561,7 @@ class AppleDecoder {
     [self label:@"Codec" x:400 y:312 width:130];
     [self label:@"Network buffer" x:550 y:312 width:220];
     self.networkBuffer =
-        [self popup:@[ @"Lowest delay · 2 ms", @"Balanced · 12 ms", @"Smooth Wi-Fi · 24 ms" ]
+        [self popup:@[ @"Low delay · 6 ms", @"Balanced · 12 ms", @"Smooth Wi-Fi · 24 ms" ]
             selected:1
                    x:550
                    y:281
@@ -587,6 +590,10 @@ class AppleDecoder {
     self.bitrateSlider.frame = NSMakeRect(172, 234, 364, 28);
     [self.window.contentView addSubview:self.bitrateSlider];
     self.bitrate = [self edit:@"20" x:560 y:234 width:100];
+    self.adaptive = [NSButton checkboxWithTitle:@"Adaptive" target:nil action:nil];
+    self.adaptive.frame = NSMakeRect(672, 234, 118, 28);
+    self.adaptive.state = NSControlStateValueOn;
+    [self.window.contentView addSubview:self.adaptive];
     self.bitrate.target = self;
     self.bitrate.action = @selector(bitrateFieldChanged:);
     self.audio = [NSButton checkboxWithTitle:@"System audio" target:nil action:nil];
@@ -1028,6 +1035,15 @@ class AppleDecoder {
 - (void)bitrateSliderChanged:(id)sender {
     self.bitrate.integerValue = self.bitrateSlider.integerValue;
 }
+- (void)performancePreset:(id)sender {
+    [self.resolution selectItemWithTitle:@"1920x1080"];
+    [self.fps selectItemWithTitle:@"60"];
+    [self.codec selectItemWithTitle:@"h264"];
+    [self.networkBuffer selectItemAtIndex:0];
+    self.bitrate.integerValue = self.bitrateSlider.integerValue = 12;
+    self.adaptive.state = NSControlStateValueOn;
+    [self showStatus:"Performance preset applied. Select Connect to use it."];
+}
 - (void)bitrateFieldChanged:(id)sender {
     self.bitrateSlider.integerValue = self.bitrate.integerValue;
 }
@@ -1041,7 +1057,7 @@ class AppleDecoder {
             saved_connection(self.ip.stringValue.UTF8String, self.code.stringValue.UTF8String);
         [self disconnect:nil];
         _pendingConnection = details;
-        _lowLatencyPresentation = c.jitter_ms <= 2;
+        _lowLatencyPresentation = c.jitter_ms <= 6;
         {
             std::lock_guard lock(_inputMutex);
             _input = InputState{};

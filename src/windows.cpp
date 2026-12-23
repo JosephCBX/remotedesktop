@@ -99,7 +99,8 @@ enum {
     ID_PASTE_INVITE,
     ID_STARTUP,
     ID_RESET_PAIRING,
-    ID_FORGET_HOST
+    ID_FORGET_HOST,
+    ID_FAST_PROFILE
 };
 struct Update {
     int type;
@@ -112,7 +113,7 @@ class WindowApp {
          resolution = nullptr, fps = nullptr, bitrate = nullptr, slider = nullptr, codec = nullptr,
          monitor = nullptr, audio = nullptr, gaming = nullptr, overlay = nullptr,
          release_key = nullptr, network_buffer = nullptr, host_fps = nullptr,
-         host_bitrate = nullptr, host_audio = nullptr, startup = nullptr;
+         host_bitrate = nullptr, host_audio = nullptr, startup = nullptr, adaptive = nullptr;
     HFONT font = nullptr, title_font = nullptr;
     HBRUSH background = CreateSolidBrush(RGB(18, 21, 26)),
            field = CreateSolidBrush(RGB(30, 35, 43));
@@ -196,12 +197,13 @@ class WindowApp {
         c.fps = std::stoi(text(fps));
         c.bitrate = std::stoi(text(bitrate)) * 1000;
         c.codec = text(codec);
-        constexpr int buffers[]{2, 12, 24};
+        constexpr int buffers[]{6, 12, 24};
         const auto selected = SendMessageW(network_buffer, CB_GETCURSEL, 0, 0);
         c.jitter_ms = buffers[std::clamp<int>(int(selected), 0, 2)];
         c.audio = SendMessageW(audio, BM_GETCHECK, 0, 0) == BST_CHECKED;
         c.gaming = SendMessageW(gaming, BM_GETCHECK, 0, 0) == BST_CHECKED;
         c.overlay = SendMessageW(overlay, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        c.automatic = SendMessageW(adaptive, BM_GETCHECK, 0, 0) == BST_CHECKED;
         c.validate();
         return c;
     }
@@ -285,6 +287,7 @@ class WindowApp {
             control(L"EDIT", L"", 298, 354, 492, 30, 0, ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP);
         control(L"BUTTON", L"Connect", 26, 398, 155, 34, ID_CONNECT, WS_TABSTOP);
         control(L"BUTTON", L"Disconnect", 193, 398, 155, 34, ID_DISCONNECT, WS_TABSTOP);
+        control(L"BUTTON", L"Performance preset", 366, 398, 226, 34, ID_FAST_PROFILE, WS_TABSTOP);
         control(L"BUTTON", L"Forget saved host", 624, 398, 166, 34, ID_FORGET_HOST, WS_TABSTOP);
         label(L"CONNECTION SETTINGS", 26, 458, 280);
         label(L"Resolution", 26, 488);
@@ -296,15 +299,17 @@ class WindowApp {
         fps = combo({L"30", L"60", L"90", L"120", L"144", L"165", L"180", L"240"}, 1, 270, 514, 110,
                     ID_FPS);
         codec = combo({L"h264", L"h265", L"av1"}, 0, 402, 514, 130, ID_CODEC);
-        network_buffer =
-            combo({L"Lowest delay · 2 ms", L"Balanced · 12 ms", L"Smooth Wi-Fi · 24 ms"}, 1, 558,
-                  514, 232, 0);
+        network_buffer = combo({L"Low delay · 6 ms", L"Balanced · 12 ms", L"Smooth Wi-Fi · 24 ms"},
+                               1, 558, 514, 232, 0);
         label(L"Bitrate (Mbps)", 26, 558);
         slider =
             control(TRACKBAR_CLASSW, L"", 180, 553, 352, 34, ID_BITRATE, TBS_NOTICKS | WS_TABSTOP);
         SendMessageW(slider, TBM_SETRANGE, TRUE, MAKELPARAM(5, 500));
         SendMessageW(slider, TBM_SETPOS, TRUE, 20);
         bitrate = control(L"EDIT", L"20", 558, 554, 100, 28, ID_BITRATE, ES_NUMBER | WS_TABSTOP);
+        adaptive =
+            control(L"BUTTON", L"Adaptive", 670, 553, 120, 28, 0, BS_AUTOCHECKBOX | WS_TABSTOP);
+        SendMessageW(adaptive, BM_SETCHECK, BST_CHECKED, 0);
         audio = control(L"BUTTON", L"System audio", 26, 606, 165, 28, ID_AUDIO,
                         BS_AUTOCHECKBOX | WS_TABSTOP);
         SendMessageW(audio, BM_SETCHECK, BST_CHECKED, 0);
@@ -566,6 +571,16 @@ class WindowApp {
                 engine->connect(details.ip, details.pairing, c, details.port);
                 break;
             }
+            case ID_FAST_PROFILE:
+                SendMessageW(resolution, CB_SETCURSEL, 1, 0);
+                SendMessageW(fps, CB_SETCURSEL, 1, 0);
+                SendMessageW(codec, CB_SETCURSEL, 0, 0);
+                SendMessageW(network_buffer, CB_SETCURSEL, 0, 0);
+                SendMessageW(slider, TBM_SETPOS, TRUE, 12);
+                SetWindowTextW(bitrate, L"12");
+                SendMessageW(adaptive, BM_SETCHECK, BST_CHECKED, 0);
+                SetWindowTextW(status, L"Performance preset applied. Select Connect to use it.");
+                break;
             case ID_COPY: {
                 auto s = wide(connection_invite(text(pair), hosting_port));
                 if (OpenClipboard(main)) {

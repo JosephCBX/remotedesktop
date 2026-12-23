@@ -36,11 +36,19 @@ the same LAN as the client. Windows Credential Manager and macOS Keychain store
 pairing information. Saved hosts can be rediscovered by certificate fingerprint
 if their device address or port changes and LAN discovery is available.
 
-Connection settings are independent of host settings. Start with the default
-**Balanced** profile (1080p60, H.264, 20 Mbps, 12 ms network buffer). For uneven
-Wi-Fi, try **Smooth Wi-Fi** (24 ms). **Lowest delay** (2 ms) is useful on a
-stable link. The network buffer setting is a packet reordering budget, not a
-measurement of total latency. Reconnect after changing stream or input settings.
+Connection settings are independent of host settings. For minimum delay, click
+**Performance preset** to select 1080p60, H.264, 12 Mbps maximum and a 6 ms
+network buffer. **Balanced** uses 12 ms of buffering and **Smooth Wi-Fi** uses
+24 ms. Start with Ethernet if possible. If the connection still stutters, try
+720p60 at 8 Mbps to reduce traffic and GPU work. With **Adaptive** enabled,
+Lantern uses measured video packet loss and input-channel round trips to trim
+the bitrate on an uneven link. The bitrate entry is the maximum. Reconnect
+after changing stream or input settings.
+
+The statistics view reports input-channel round-trip time separately from
+decode time and frame interval. A round trip measures a message going to the
+host and back. The display, game and input processing also contribute to the
+time between an actual mouse movement and an onscreen response.
 The cursor is visible in desktop mode. **Gaming input (hide pointer)** enables
 relative mouse movement for games that use it.
 
