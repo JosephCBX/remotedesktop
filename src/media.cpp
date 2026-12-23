@@ -91,7 +91,7 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
                 : c.gaming ? "appsrc name=fresh_capture is-live=true format=time block=false "
                              "max-buffers=1 leaky-type=downstream"
                            : "d3d11screencapturesrc name=capture monitor-index=" +
-                                 std::to_string(c.monitor) + " show-cursor=true";
+                                 std::to_string(c.monitor) + " show-cursor=false";
             text += " " + source +
                     " ! video/x-raw(memory:D3D11Memory),framerate=" + std::to_string(c.fps) + "/1";
             if (c.test && c.width)
@@ -148,6 +148,10 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
                 g_object_set(ice, "ice-tcp", FALSE, nullptr);
             g_object_unref(ice);
         }
+        if (auto* rtp = gst_bin_get_by_name(GST_BIN(peer_), "rtpbin")) {
+            g_object_set(rtp, "do-lost", TRUE, "drop-on-latency", TRUE, nullptr);
+            gst_object_unref(rtp);
+        }
         g_signal_connect(peer_, "on-ice-candidate",
                          G_CALLBACK(+[](GstElement*, guint line, gchar* candidate, gpointer u) {
                              auto* m = static_cast<Media*>(u);
@@ -184,7 +188,7 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
 #endif
             encoder_ = gst_bin_get_by_name(GST_BIN(pipeline_), "encoder");
             setting(encoder_, "bitrate", std::to_string(active_bitrate_));
-            setting(encoder_, "gop-size", std::to_string(c.fps));
+            setting(encoder_, "gop-size", std::to_string(std::max(1, c.fps / 2)));
             setting(encoder_, "bframes", "0");
             setting(encoder_, "b-frames", "0");
             setting(encoder_, "rc-lookahead", "0");
@@ -389,6 +393,7 @@ void Media::receive_input(GstWebRTCDataChannel* ch, GBytes* bytes) {
         d->buttons_down = d->buttons_up = 0;
     } else {
         d->x = d->y = d->wheel = d->horizontal_wheel = 0;
+        d->move_absolute = false;
     }
     if (hooks_.inject)
         hooks_.inject(*d);

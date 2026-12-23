@@ -1,5 +1,6 @@
 #include "lantern/app.hpp"
 #include "lantern/keymap.hpp"
+#include "lantern/preferences.hpp"
 #include <algorithm>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -23,7 +24,7 @@ void native_inject(const InputDelta& d) {
     if (d.gaming) {
         if (d.x || d.y)
             mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE, LONG(d.x), LONG(d.y));
-    } else
+    } else if (d.move_absolute)
         mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, d.absolute_x,
               d.absolute_y);
     if (d.wheel)
@@ -95,7 +96,10 @@ enum {
     ID_GAMING,
     ID_OVERLAY,
     ID_RELEASE,
-    ID_PASTE_INVITE
+    ID_PASTE_INVITE,
+    ID_STARTUP,
+    ID_RESET_PAIRING,
+    ID_FORGET_HOST
 };
 struct Update {
     int type;
@@ -107,13 +111,15 @@ class WindowApp {
          stats = nullptr, pair = nullptr, ip = nullptr, code = nullptr, hosts = nullptr,
          resolution = nullptr, fps = nullptr, bitrate = nullptr, slider = nullptr, codec = nullptr,
          monitor = nullptr, audio = nullptr, gaming = nullptr, overlay = nullptr,
-         release_key = nullptr;
+         release_key = nullptr, network_buffer = nullptr, host_fps = nullptr,
+         host_bitrate = nullptr, host_audio = nullptr, startup = nullptr;
     HFONT font = nullptr, title_font = nullptr;
     HBRUSH background = CreateSolidBrush(RGB(18, 21, 26)),
            field = CreateSolidBrush(RGB(30, 35, 43));
     std::unique_ptr<Engine> engine;
     std::thread discover_worker;
-    bool discovering = false, joining = false;
+    bool discovering = false, joining = false, input_active = false, desktop_position = false;
+    std::optional<ConnectionDetails> pending_connection;
     uint16_t hosting_port = 47990;
     InputState input;
     bool captured = false, client_connected = false, fullscreen = false;
@@ -190,12 +196,52 @@ class WindowApp {
         c.fps = std::stoi(text(fps));
         c.bitrate = std::stoi(text(bitrate)) * 1000;
         c.codec = text(codec);
-        c.monitor = std::stoi(text(monitor));
+        constexpr int buffers[]{2, 12, 24};
+        const auto selected = SendMessageW(network_buffer, CB_GETCURSEL, 0, 0);
+        c.jitter_ms = buffers[std::clamp<int>(int(selected), 0, 2)];
         c.audio = SendMessageW(audio, BM_GETCHECK, 0, 0) == BST_CHECKED;
         c.gaming = SendMessageW(gaming, BM_GETCHECK, 0, 0) == BST_CHECKED;
         c.overlay = SendMessageW(overlay, BM_GETCHECK, 0, 0) == BST_CHECKED;
         c.validate();
         return c;
+    }
+    Config host_config() {
+        Config c;
+        c.monitor = std::stoi(text(monitor));
+        c.fps = std::stoi(text(host_fps));
+        c.bitrate = std::stoi(text(host_bitrate)) * 1000;
+        c.audio = SendMessageW(host_audio, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        c.validate();
+        return c;
+    }
+    static constexpr auto run_key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    static constexpr auto run_value = L"Lantern LAN Host";
+    bool starts_at_login() {
+        DWORD size = 0;
+        return RegGetValueW(HKEY_CURRENT_USER, run_key, run_value, RRF_RT_REG_SZ, nullptr, nullptr,
+                            &size) == ERROR_SUCCESS;
+    }
+    void change_startup(bool enabled) {
+        if (!enabled) {
+            auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, run_key, run_value);
+            if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND)
+                throw std::runtime_error("Could not remove Lantern from Windows startup.");
+            return;
+        }
+        wchar_t path[32768]{};
+        DWORD length = GetModuleFileNameW(nullptr, path, DWORD(std::size(path)));
+        if (!length || length >= std::size(path))
+            throw std::runtime_error("Could not locate the Lantern launcher.");
+        auto launcher = std::wstring(path, length);
+        launcher.resize(launcher.find_last_of(L"\\") + 1);
+        launcher += L"lantern-ui.exe";
+        if (GetFileAttributesW(launcher.c_str()) == INVALID_FILE_ATTRIBUTES)
+            throw std::runtime_error("Start at sign-in requires the packaged Lantern launcher.");
+        save_secret("host-settings", host_config().serialize());
+        auto command = L"\"" + launcher + L"\"";
+        if (RegSetKeyValueW(HKEY_CURRENT_USER, run_key, run_value, REG_SZ, command.c_str(),
+                            DWORD((command.size() + 1) * sizeof(wchar_t))) != ERROR_SUCCESS)
+            throw std::runtime_error("Could not add Lantern to Windows startup.");
     }
     void initialize() {
         font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -210,8 +256,21 @@ class WindowApp {
         label(L"HOST ON THIS PC", 26, 104, 250);
         control(L"BUTTON", L"Start hosting", 26, 132, 155, 34, ID_HOST, WS_TABSTOP);
         control(L"BUTTON", L"Stop", 193, 132, 100, 34, ID_STOP, WS_TABSTOP);
+        label(L"FPS limit", 320, 107, 110);
+        label(L"Mbps limit", 440, 107, 110);
+        label(L"Monitor", 553, 107, 80);
+        host_fps = combo({L"30", L"60", L"90", L"120", L"144", L"165", L"180", L"240"}, 3, 320, 134,
+                         105, 0);
+        host_bitrate = control(L"EDIT", L"50", 440, 134, 94, 30, 0, ES_NUMBER | WS_TABSTOP);
+        monitor = control(L"EDIT", L"0", 553, 134, 70, 30, ID_MONITOR, ES_NUMBER | WS_TABSTOP);
+        host_audio =
+            control(L"BUTTON", L"Share audio", 645, 134, 145, 30, 0, BS_AUTOCHECKBOX | WS_TABSTOP);
+        SendMessageW(host_audio, BM_SETCHECK, BST_CHECKED, 0);
         pair = control(L"EDIT", L"", 26, 206, 580, 30, 0, ES_READONLY | ES_AUTOHSCROLL);
-        label(L"Start hosting, then send your private invite to the other device.", 26, 180, 720);
+        label(L"Pair once on each device", 26, 180, 300);
+        startup = control(L"BUTTON", L"Host at Windows sign-in", 320, 174, 280, 28, ID_STARTUP,
+                          BS_AUTOCHECKBOX | WS_TABSTOP);
+        control(L"BUTTON", L"Reset pairing", 624, 172, 166, 28, ID_RESET_PAIRING, WS_TABSTOP);
         control(L"BUTTON", L"Copy invite", 624, 206, 166, 30, ID_COPY, WS_TABSTOP);
         EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
         label(L"CONNECT TO A HOST", 26, 254, 250);
@@ -226,29 +285,31 @@ class WindowApp {
             control(L"EDIT", L"", 298, 354, 492, 30, 0, ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP);
         control(L"BUTTON", L"Connect", 26, 398, 155, 34, ID_CONNECT, WS_TABSTOP);
         control(L"BUTTON", L"Disconnect", 193, 398, 155, 34, ID_DISCONNECT, WS_TABSTOP);
-        label(L"STREAM SETTINGS", 26, 458, 250);
+        control(L"BUTTON", L"Forget saved host", 624, 398, 166, 34, ID_FORGET_HOST, WS_TABSTOP);
+        label(L"CONNECTION SETTINGS", 26, 458, 280);
         label(L"Resolution", 26, 488);
         label(L"FPS", 270, 488);
         label(L"Codec", 402, 488);
-        label(L"Monitor", 558, 488);
+        label(L"Network buffer", 558, 488, 230);
         resolution = combo({L"1280x720", L"1920x1080", L"2560x1440", L"3840x2160", L"Native"}, 1,
                            26, 514, 220, ID_RESOLUTION);
         fps = combo({L"30", L"60", L"90", L"120", L"144", L"165", L"180", L"240"}, 1, 270, 514, 110,
                     ID_FPS);
         codec = combo({L"h264", L"h265", L"av1"}, 0, 402, 514, 130, ID_CODEC);
-        monitor = control(L"EDIT", L"0", 558, 514, 100, 28, ID_MONITOR, ES_NUMBER | WS_TABSTOP);
+        network_buffer =
+            combo({L"Lowest delay · 2 ms", L"Balanced · 12 ms", L"Smooth Wi-Fi · 24 ms"}, 1, 558,
+                  514, 232, 0);
         label(L"Bitrate (Mbps)", 26, 558);
         slider =
             control(TRACKBAR_CLASSW, L"", 180, 553, 352, 34, ID_BITRATE, TBS_NOTICKS | WS_TABSTOP);
         SendMessageW(slider, TBM_SETRANGE, TRUE, MAKELPARAM(5, 500));
-        SendMessageW(slider, TBM_SETPOS, TRUE, 50);
-        bitrate = control(L"EDIT", L"50", 558, 554, 100, 28, ID_BITRATE, ES_NUMBER | WS_TABSTOP);
+        SendMessageW(slider, TBM_SETPOS, TRUE, 20);
+        bitrate = control(L"EDIT", L"20", 558, 554, 100, 28, ID_BITRATE, ES_NUMBER | WS_TABSTOP);
         audio = control(L"BUTTON", L"System audio", 26, 606, 165, 28, ID_AUDIO,
                         BS_AUTOCHECKBOX | WS_TABSTOP);
         SendMessageW(audio, BM_SETCHECK, BST_CHECKED, 0);
-        gaming = control(L"BUTTON", L"Gaming input", 210, 606, 165, 28, ID_GAMING,
+        gaming = control(L"BUTTON", L"Gaming input (hide pointer)", 181, 606, 212, 28, ID_GAMING,
                          BS_AUTOCHECKBOX | WS_TABSTOP);
-        SendMessageW(gaming, BM_SETCHECK, BST_CHECKED, 0);
         overlay = control(L"BUTTON", L"Statistics", 402, 606, 130, 28, ID_OVERLAY,
                           BS_AUTOCHECKBOX | WS_TABSTOP);
         SendMessageW(overlay, BM_SETCHECK, BST_CHECKED, 0);
@@ -276,6 +337,29 @@ class WindowApp {
         SendMessageW(stream_stats, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         SetLayeredWindowAttributes(stream_stats, 0, 220, LWA_ALPHA);
         SetTimer(main, 1, 20, nullptr);
+        try {
+            if (auto stored = read_secret("host-settings")) {
+                auto settings = Config::parse(*stored);
+                auto rate = std::to_wstring(settings.fps);
+                SendMessageW(host_fps, CB_SELECTSTRING, -1, reinterpret_cast<LPARAM>(rate.c_str()));
+                SetWindowTextW(host_bitrate, std::to_wstring(settings.bitrate / 1000).c_str());
+                SetWindowTextW(monitor, std::to_wstring(settings.monitor).c_str());
+                SendMessageW(host_audio, BM_SETCHECK, settings.audio ? BST_CHECKED : BST_UNCHECKED,
+                             0);
+            }
+            if (auto saved = read_secret("last-host")) {
+                auto details = connection_details("", *saved);
+                SetWindowTextW(ip, wide(details.endpoint()).c_str());
+                SetWindowTextW(status,
+                               L"Saved host ready. Select Connect without entering a code.");
+            }
+        } catch (const std::exception& e) {
+            SetWindowTextW(status, wide(e.what()).c_str());
+        }
+        if (starts_at_login()) {
+            SendMessageW(startup, BM_SETCHECK, BST_CHECKED, 0);
+            command(ID_HOST);
+        }
         command(ID_DISCOVER);
     }
     bool held(unsigned usage) { return (input.keys[usage / 8] & (1 << (usage % 8))) != 0; }
@@ -284,6 +368,7 @@ class WindowApp {
         engine->input(input, reliable);
     }
     void unlock() {
+        input_active = desktop_position = false;
         if (captured) {
             captured = false;
             ClipCursor(nullptr);
@@ -300,7 +385,7 @@ class WindowApp {
             transmit(true);
     }
     void lock() {
-        if (!client_connected)
+        if (!client_connected || input_active)
             return;
         input.gaming = SendMessageW(gaming, BM_GETCHECK, 0, 0) == BST_CHECKED;
         SetFocus(stream);
@@ -310,6 +395,7 @@ class WindowApp {
             update(0, "Raw input registration failed");
             return;
         }
+        input_active = true;
         if (input.gaming) {
             captured = true;
             RECT rect;
@@ -325,7 +411,7 @@ class WindowApp {
         }
     }
     void raw(LPARAM l) {
-        if (!client_connected || GetFocus() != stream)
+        if (!input_active || !client_connected || GetFocus() != stream)
             return;
         UINT size = 0;
         GetRawInputData(reinterpret_cast<HRAWINPUT>(l), RID_INPUT, nullptr, &size,
@@ -380,6 +466,7 @@ class WindowApp {
             if (m.usButtonFlags & RI_MOUSE_HWHEEL)
                 input.horizontal_wheel += SHORT(m.usButtonData);
             if (!input.gaming) {
+                desktop_position = true;
                 POINT p;
                 GetCursorPos(&p);
                 ScreenToClient(stream, &p);
@@ -423,13 +510,43 @@ class WindowApp {
                 SetWindowTextW(pair, L"");
                 EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
                 SetWindowTextW(status, L"Starting the host…");
-                engine->host(config());
+                {
+                    auto settings = host_config();
+                    save_secret("host-settings", settings.serialize());
+                    engine->host(settings, 47990, false, true);
+                }
+                break;
+            case ID_STARTUP:
+                try {
+                    change_startup(SendMessageW(startup, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                } catch (...) {
+                    SendMessageW(startup, BM_SETCHECK,
+                                 starts_at_login() ? BST_CHECKED : BST_UNCHECKED, 0);
+                    throw;
+                }
+                break;
+            case ID_RESET_PAIRING:
+                if (MessageBoxW(main,
+                                L"Reset pairing and disconnect every device paired with this host?",
+                                L"Reset Lantern pairing", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    command(ID_STOP);
+                    forget_secret("host-identity");
+                    SetWindowTextW(status, L"Pairing reset. Start hosting and copy a new invite.");
+                }
+                break;
+            case ID_FORGET_HOST:
+                forget_secret("last-host");
+                pending_connection.reset();
+                SetWindowTextW(ip, L"");
+                SetWindowTextW(code, L"");
+                SetWindowTextW(status, L"Saved host forgotten.");
                 break;
             case ID_STOP:
             case ID_DISCONNECT:
                 unlock();
                 engine->stop();
                 joining = false;
+                pending_connection.reset();
                 SetWindowTextW(pair, L"");
                 EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
                 client_connected = false;
@@ -438,9 +555,10 @@ class WindowApp {
                 break;
             case ID_CONNECT: {
                 auto c = config();
-                auto details = connection_details(text(ip), text(code));
+                auto details = saved_connection(text(ip), text(code));
                 unlock();
                 joining = true;
+                pending_connection = details;
                 input = InputState{};
                 input.gaming = c.gaming;
                 SetWindowTextW(pair, L"");
@@ -593,9 +711,10 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
                            std::to_wstring(SendMessageW(app->slider, TBM_GETPOS, 0, 0)).c_str());
         return 0;
     case WM_TIMER:
-        if (app->client_connected && now_us() - app->last_heartbeat > 50000) {
+        if (app->client_connected && app->input_active && now_us() - app->last_heartbeat > 50000) {
             app->transmit(true);
-            app->transmit(false);
+            if (app->input.gaming || app->desktop_position)
+                app->transmit(false);
             app->last_heartbeat = now_us();
         }
         return 0;
@@ -613,9 +732,18 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 SetWindowPos(app->stream_stats, HWND_TOP, 10, 10, 1050, 138, SWP_SHOWWINDOW);
         } else if (u->type == 3) {
             app->client_connected = app->joining && u->text == "1";
-            if (app->client_connected)
+            if (app->client_connected) {
+                try {
+                    if (app->pending_connection) {
+                        remember_connection(*app->pending_connection);
+                        SetWindowTextW(app->ip, wide(app->pending_connection->endpoint()).c_str());
+                        SetWindowTextW(app->code, L"");
+                    }
+                } catch (const std::exception& e) {
+                    SetWindowTextW(app->status, wide(e.what()).c_str());
+                }
                 ShowWindow(app->stream, SW_SHOW);
-            else {
+            } else {
                 app->unlock();
                 ShowWindow(app->stream, SW_HIDE);
             }

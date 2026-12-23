@@ -1,9 +1,11 @@
 #include "lantern/net.hpp"
+#include "lantern/preferences.hpp"
 #include <algorithm>
 #include <charconv>
 #include <csignal>
 #include <cstring>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/x509.h>
 #include <stdexcept>
@@ -159,44 +161,78 @@ static std::string cert_fingerprint(X509* c) {
         throw std::runtime_error("Certificate digest failed");
     return hex({bytes, len});
 }
-Identity::Identity() {
-    context = SSL_CTX_new(TLS_server_method());
-    EVP_PKEY* key = EVP_EC_gen("prime256v1");
-    X509* cert = X509_new();
-    if (!context || !key || !cert) {
-        EVP_PKEY_free(key);
-        X509_free(cert);
-        SSL_CTX_free(context);
-        context = nullptr;
-        throw std::runtime_error("TLS identity allocation failed");
+Identity::Identity(bool remember, const std::string& storage_name) {
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ssl(SSL_CTX_new(TLS_server_method()),
+                                                          SSL_CTX_free);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(nullptr, EVP_PKEY_free);
+    std::unique_ptr<X509, decltype(&X509_free)> cert(nullptr, X509_free);
+    if (!ssl)
+        throw std::runtime_error("TLS identity allocation failed.");
+    auto saved = remember ? read_secret(storage_name) : std::nullopt;
+    if (saved) {
+        std::unique_ptr<BIO, decltype(&BIO_free)> pem(
+            saved->size() > 65 ? BIO_new_mem_buf(saved->data() + 65, int(saved->size() - 65))
+                               : nullptr,
+            BIO_free);
+        if (saved->size() > 65 && (*saved)[64] == '\n' && unhex(saved->substr(0, 64)) && pem) {
+            key.reset(PEM_read_bio_PrivateKey(pem.get(), nullptr, nullptr, nullptr));
+            cert.reset(PEM_read_bio_X509(pem.get(), nullptr, nullptr, nullptr));
+            token = saved->substr(0, 64);
+        }
+        OPENSSL_cleanse(saved->data(), saved->size());
+        if (!key || !cert)
+            throw std::runtime_error("Saved host identity could not be read. Use Reset pairing and "
+                                     "start hosting again.");
+    } else {
+        key.reset(EVP_EC_gen("prime256v1"));
+        cert.reset(X509_new());
+        if (!key || !cert)
+            throw std::runtime_error("TLS identity allocation failed.");
+        X509_set_version(cert.get(), 2);
+        ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1);
+        X509_gmtime_adj(X509_getm_notBefore(cert.get()), -60);
+        X509_gmtime_adj(X509_getm_notAfter(cert.get()), 86400L * 3650);
+        X509_set_pubkey(cert.get(), key.get());
+        auto* name = X509_get_subject_name(cert.get());
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>("Lantern LAN host"), -1,
+                                   -1, 0);
+        X509_set_issuer_name(cert.get(), name);
+        std::array<uint8_t, 32> secret{};
+        if (!X509_sign(cert.get(), key.get(), EVP_sha256()) ||
+            RAND_bytes(secret.data(), int(secret.size())) != 1)
+            throw std::runtime_error("TLS identity generation failed.");
+        token = hex(secret);
+        OPENSSL_cleanse(secret.data(), secret.size());
     }
-    X509_set_version(cert, 2);
-    ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
-    X509_gmtime_adj(X509_getm_notBefore(cert), -60);
-    X509_gmtime_adj(X509_getm_notAfter(cert), 86400L * 30);
-    X509_set_pubkey(cert, key);
-    auto* name = X509_get_subject_name(cert);
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                               reinterpret_cast<const unsigned char*>("Lantern LAN host"), -1, -1,
-                               0);
-    X509_set_issuer_name(cert, name);
-    bool ok = X509_sign(cert, key, EVP_sha256()) && SSL_CTX_use_certificate(context, cert) &&
-              SSL_CTX_use_PrivateKey(context, key);
-    if (ok)
-        fingerprint = cert_fingerprint(cert);
-    EVP_PKEY_free(key);
-    X509_free(cert);
-    std::array<uint8_t, 32> secret{};
-    if (!ok || RAND_bytes(secret.data(), int(secret.size())) != 1) {
-        SSL_CTX_free(context);
-        context = nullptr;
-        throw std::runtime_error("TLS identity generation failed");
+    if (SSL_CTX_use_certificate(ssl.get(), cert.get()) != 1 ||
+        SSL_CTX_use_PrivateKey(ssl.get(), key.get()) != 1 ||
+        SSL_CTX_check_private_key(ssl.get()) != 1)
+        throw std::runtime_error("Lantern could not load its TLS certificate and key.");
+    if (remember && !saved) {
+        std::unique_ptr<BIO, decltype(&BIO_free)> pem(BIO_new(BIO_s_mem()), BIO_free);
+        if (!pem ||
+            !PEM_write_bio_PrivateKey(pem.get(), key.get(), nullptr, nullptr, 0, nullptr,
+                                      nullptr) ||
+            !PEM_write_bio_X509(pem.get(), cert.get()))
+            throw std::runtime_error("Lantern could not encode the host identity for storage.");
+        char* data = nullptr;
+        const auto size = BIO_get_mem_data(pem.get(), &data);
+        auto record = token + '\n' + std::string(data, size_t(size));
+        try {
+            save_secret(storage_name, record);
+        } catch (...) {
+            OPENSSL_cleanse(record.data(), record.size());
+            throw;
+        }
+        OPENSSL_cleanse(record.data(), record.size());
+        OPENSSL_cleanse(data, size_t(size));
     }
-    token = hex(secret);
-    OPENSSL_cleanse(secret.data(), secret.size());
-    SSL_CTX_set_min_proto_version(context, TLS1_3_VERSION);
-    SSL_CTX_set_options(context, SSL_OP_NO_TICKET);
-    SSL_CTX_set_num_tickets(context, 0);
+    fingerprint = cert_fingerprint(cert.get());
+    SSL_CTX_set_min_proto_version(ssl.get(), TLS1_3_VERSION);
+    SSL_CTX_set_options(ssl.get(), SSL_OP_NO_TICKET);
+    SSL_CTX_set_num_tickets(ssl.get(), 0);
+    context = ssl.release();
 }
 Identity::~Identity() {
     SSL_CTX_free(context);
@@ -424,6 +460,24 @@ std::string connection_invite(const std::string& code, uint16_t port) {
     return "lantern://" + address_text(interfaces.front().ip) + ":" + std::to_string(port) + "/" +
            code;
 }
+ConnectionDetails saved_connection(const std::string& address, const std::string& code) {
+    if (!trim(code).empty())
+        return connection_details(address, code);
+    auto saved = read_secret("last-host");
+    if (!saved)
+        throw std::runtime_error(
+            "Paste your host's invite once. Lantern will remember it after connecting.");
+    auto details = connection_details("", *saved);
+    if (!trim(address).empty() && trim(address) != details.endpoint())
+        return connection_details(address, details.pairing);
+    return details;
+}
+void remember_connection(const ConnectionDetails& details) {
+    auto current = read_secret("last-host");
+    auto invite = details.invite();
+    if (!current || *current != invite)
+        save_secret("last-host", invite);
+}
 std::vector<Discovered> discover(int ms, bool loopback_only) {
     network_init();
     Socket s = static_cast<Socket>(socket(AF_INET, SOCK_DGRAM, 0));
@@ -485,9 +539,17 @@ std::vector<Discovered> discover(int ms, bool loopback_only) {
                 continue;
             char ip[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+            auto name = text.substr(p + 1, 170);
+            std::string fingerprint;
+            if (auto marker = name.find('\t'); marker != std::string::npos) {
+                auto suffix = name.substr(marker + 1);
+                if (suffix.size() == 64 && unhex(suffix))
+                    fingerprint = suffix;
+                name.resize(marker);
+            }
             if (result.size() < 64 && std::none_of(result.begin(), result.end(),
                                                    [&](const auto& h) { return h.ip == ip; }))
-                result.push_back({ip, text.substr(p + 1, 100), uint16_t(port)});
+                result.push_back({ip, name, uint16_t(port), fingerprint});
         } catch (...) {
         }
     }
@@ -496,7 +558,8 @@ std::vector<Discovered> discover(int ms, bool loopback_only) {
         std::erase_if(result, [](const auto& host) { return host.ip == "127.0.0.1"; });
     return result;
 }
-void discovery_server(std::atomic<bool>& stop, uint16_t port, bool loopback_only) {
+void discovery_server(std::atomic<bool>& stop, uint16_t port, bool loopback_only,
+                      const std::string& fingerprint) {
     network_init();
     Socket s = static_cast<Socket>(socket(AF_INET, SOCK_DGRAM, 0));
     sockaddr_in a{};
@@ -510,6 +573,8 @@ void discovery_server(std::atomic<bool>& stop, uint16_t port, bool loopback_only
     char name[128]{};
     gethostname(name, sizeof(name) - 1);
     std::string reply = "LANTERN_HOST_1 " + std::to_string(port) + " " + name;
+    if (!fingerprint.empty())
+        reply += '\t' + fingerprint;
     while (!stop) {
         if (!readable(s, 100))
             continue;

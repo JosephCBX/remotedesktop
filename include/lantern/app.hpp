@@ -19,14 +19,14 @@ class Engine {
     std::string csv_path_;
     void publish(std::shared_ptr<Media>);
     void session(TlsConnection&, bool host, Config, std::string token,
-                 bool* ever_connected = nullptr);
+                 bool* ever_connected = nullptr, bool enforce_host_settings = false);
     void status(const std::string&);
 
   public:
     Engine(Hooks hooks, Events events = {}, std::string csv_path = {})
         : hooks_(std::move(hooks)), events_(std::move(events)), csv_path_(std::move(csv_path)) {}
     ~Engine() { stop(); }
-    void host(Config, uint16_t port = 47990, bool loopback = false);
+    void host(Config, uint16_t port = 47990, bool loopback = false, bool remember = false);
     void connect(const std::string& ip, const std::string& pairing, Config, uint16_t port = 47990,
                  bool reconnect = true);
     void stop();
@@ -41,5 +41,6 @@ class Engine {
 int native_app();
 void native_inject(const InputDelta&);
 int self_test();
+int pairing_storage_test();
 int benchmark(const Config&, int seconds, const std::string& output);
 } // namespace lantern

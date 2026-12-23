@@ -17,14 +17,32 @@ From this checkout:
 ```
 
 1. On the host, choose a monitor and click **Start hosting**.
-2. Click **Copy invite**. Send the invite privately to the client. It includes
-   the host address, port and pairing code. Restart hosting to revoke the invite.
+2. Click **Copy invite** once and send it privately to the client. After the
+   first connection Lantern remembers that host. On later visits, click
+   **Connect** with the pairing field empty. **Reset pairing** on the host
+   revokes existing invites and saved connections. **Forget saved host** clears
+   the client’s saved host.
 3. On the client, click **Paste invite**, then **Connect**. This works without
    discovery. You can also use **Refresh hosts** or enter the host's IPv4 address
    and the raw pairing code. One client is supported.
 4. Click the stream to capture gaming input. **F8** releases it; select F9 or
    F10 to change this. **Ctrl+Alt+Shift+Q** also releases it. **F11** toggles
    fullscreen. Focus loss and disconnect release all injected keys/buttons.
+
+The Windows **Host at Windows sign-in** checkbox starts Lantern and hosts with
+the saved monitor, audio, FPS limit and bitrate limit when you sign in. Keep the
+extracted application at the same path. The PC must be awake, signed in and on
+the same LAN as the client. Windows Credential Manager and macOS Keychain store
+pairing information. Saved hosts can be rediscovered by certificate fingerprint
+if their device address or port changes and LAN discovery is available.
+
+Connection settings are independent of host settings. Start with the default
+**Balanced** profile (1080p60, H.264, 20 Mbps, 12 ms network buffer). For uneven
+Wi-Fi, try **Smooth Wi-Fi** (24 ms). **Lowest delay** (2 ms) is useful on a
+stable link. The network buffer setting is a packet reordering budget, not a
+measurement of total latency. Reconnect after changing stream or input settings.
+The cursor is visible in desktop mode. **Gaming input (hide pointer)** enables
+relative mouse movement for games that use it.
 
 Allow the application through the OS firewall on your private LAN if needed.
 If discovery shows no hosts, try the invite first. If Lantern reports it cannot

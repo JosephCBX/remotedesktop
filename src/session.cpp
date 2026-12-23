@@ -1,4 +1,6 @@
 #include "lantern/app.hpp"
+#include "lantern/preferences.hpp"
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -51,7 +53,7 @@ Engine::Counters Engine::counters() {
             count(media_->decoded_audio)};
 }
 void Engine::session(TlsConnection& tls, bool host, Config c, std::string token,
-                     bool* ever_connected) {
+                     bool* ever_connected, bool enforce_host_settings) {
     uint64_t deadline = now_us() + 10000000, last_received = now_us(), last_ping = 0,
              last_stats = 0;
     bool authorized = false, notified = false;
@@ -82,6 +84,12 @@ void Engine::session(TlsConnection& tls, bool host, Config c, std::string token,
                         requested.test = c.test;
                         // A host may disable audio regardless of the client request.
                         requested.audio = requested.audio && c.audio;
+                        if (enforce_host_settings) {
+                            requested.fps = std::min(c.fps, requested.fps);
+                            requested.bitrate = std::min(c.bitrate, requested.bitrate);
+                            requested.encoder = c.encoder;
+                            requested.preset = c.preset;
+                        }
                         c = requested;
                         tls.send('C', c.serialize());
                     } else {
@@ -162,15 +170,15 @@ void Engine::session(TlsConnection& tls, bool host, Config c, std::string token,
     if (events_.connected)
         events_.connected(false);
 }
-void Engine::host(Config c, uint16_t port, bool loopback) {
+void Engine::host(Config c, uint16_t port, bool loopback, bool remember) {
     stop();
     c.validate();
     stop_ = false;
-    worker_ = std::thread([this, c, port, loopback] {
+    worker_ = std::thread([this, c, port, loopback, remember] {
         Socket listener = invalid_socket;
         std::thread discovery;
         try {
-            Identity identity;
+            Identity identity(remember);
             uint16_t listening_port = port;
             try {
                 listener = listen_tcp(listening_port, loopback);
@@ -182,8 +190,9 @@ void Engine::host(Config c, uint16_t port, bool loopback) {
                 listener = listen_tcp(listening_port, false);
             }
             if (!loopback)
-                discovery = std::thread(
-                    [this, listening_port] { discovery_server(stop_, listening_port); });
+                discovery = std::thread([this, listening_port, fingerprint = identity.fingerprint] {
+                    discovery_server(stop_, listening_port, false, fingerprint);
+                });
             if (events_.listening)
                 events_.listening(listening_port);
             if (events_.pairing)
@@ -196,7 +205,7 @@ void Engine::host(Config c, uint16_t port, bool loopback) {
                     continue;
                 try {
                     TlsConnection tls(s, &identity, {});
-                    session(tls, true, c, identity.token);
+                    session(tls, true, c, identity.token, nullptr, remember);
                 } catch (const std::exception& e) {
                     status(std::string("Session ended: ") + e.what() +
                            ". Host is still available.");
@@ -221,12 +230,32 @@ void Engine::connect(const std::string& ip, const std::string& pairing, Config c
     worker_ = std::thread([this, ip, pairing, c, port, reconnect] {
         int attempts = 0;
         bool ever_connected = false;
+        auto address = ip;
+        auto endpoint_port = port;
         while (!stop_) {
             try {
                 status(attempts ? "Reconnecting..." : "Connecting...");
-                auto s = connect_tcp(ip, port);
-                TlsConnection tls(s, nullptr, pairing);
-                session(tls, false, c, pairing.substr(65), &ever_connected);
+                std::unique_ptr<TlsConnection> tls;
+                try {
+                    tls = std::make_unique<TlsConnection>(connect_tcp(address, endpoint_port),
+                                                          nullptr, pairing);
+                } catch (const std::exception&) {
+                    if (stop_)
+                        break;
+                    auto alternatives = discover();
+                    auto match = std::find_if(
+                        alternatives.begin(), alternatives.end(), [&](const auto& host) {
+                            return host.fingerprint == pairing.substr(0, 64) &&
+                                   (host.ip != address || host.port != endpoint_port);
+                        });
+                    if (match == alternatives.end())
+                        throw;
+                    tls = std::make_unique<TlsConnection>(connect_tcp(match->ip, match->port),
+                                                          nullptr, pairing);
+                    address = match->ip;
+                    endpoint_port = match->port;
+                }
+                session(*tls, false, c, pairing.substr(65), &ever_connected);
                 if (!reconnect || !ever_connected)
                     break;
             } catch (const std::exception& e) {
@@ -310,6 +339,27 @@ int benchmark(const Config& config, int seconds, const std::string& output) {
               << " decoded=" << cc.decoded << " audio_buffers=" << cc.audio
               << " input_callbacks=" << received << "\nCSV: " << output << "-{host,client}.csv\n";
     return received && hc.encoded > 0 && cc.decoded > 0 && (!config.audio || cc.audio > 0) ? 0 : 1;
+}
+int pairing_storage_test() {
+    const auto name = "identity-test-" + std::to_string(now_us());
+    try {
+        auto first = Identity(true, name).pairing();
+        auto reopened = Identity(true, name).pairing();
+        if (!constant_equal(first, reopened))
+            throw std::runtime_error("Restart changed the stored pairing.");
+        forget_secret(name);
+        if (constant_equal(first, Identity(true, name).pairing()))
+            throw std::runtime_error("Reset did not revoke the old pairing.");
+        forget_secret(name);
+    } catch (...) {
+        try {
+            forget_secret(name);
+        } catch (...) {
+        }
+        throw;
+    }
+    std::cout << "PASS: protected host identity survives reload and reset revokes it\n";
+    return 0;
 }
 int self_test() {
     // Validate real TLS handshakes and framing, certificate pin rejection, and token comparison.
