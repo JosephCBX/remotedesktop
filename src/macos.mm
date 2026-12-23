@@ -346,8 +346,8 @@ class AppleDecoder {
     std::atomic<int> _releaseUsage;
     double _fractionX, _fractionY;
     std::thread _discovery;
-    bool _discovering = false;
-    uint16_t _hostingPort = 47990;
+    bool _discovering;
+    uint16_t _hostingPort;
     std::function<void(const InputDelta&)> _hostInput;
     std::vector<Discovered> _discovered;
     bool _hosting;
@@ -435,6 +435,7 @@ class AppleDecoder {
     return c;
 }
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
+    _hostingPort = 47990;
     NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     _releaseUsage = 65;
     NSMenu* menu = [NSMenu new];
