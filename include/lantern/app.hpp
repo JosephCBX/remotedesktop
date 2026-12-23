@@ -7,6 +7,7 @@ namespace lantern {
 struct Events {
     std::function<void(const std::string&)> status, pairing, statistics;
     std::function<void(bool)> connected;
+    std::function<void(uint16_t)> listening;
 };
 class Engine {
     std::atomic<bool> stop_ = false;

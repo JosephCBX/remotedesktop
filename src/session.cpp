@@ -171,12 +171,24 @@ void Engine::host(Config c, uint16_t port, bool loopback) {
         std::thread discovery;
         try {
             Identity identity;
-            listener = listen_tcp(port, loopback);
+            uint16_t listening_port = port;
+            try {
+                listener = listen_tcp(listening_port, loopback);
+            } catch (const std::exception&) {
+                if (loopback || listening_port != 47990)
+                    throw;
+                // Sunshine also uses TCP 47990 for its web interface.
+                listening_port = 48190;
+                listener = listen_tcp(listening_port, false);
+            }
             if (!loopback)
-                discovery = std::thread([&] { discovery_server(stop_, port); });
+                discovery = std::thread(
+                    [this, listening_port] { discovery_server(stop_, listening_port); });
+            if (events_.listening)
+                events_.listening(listening_port);
             if (events_.pairing)
                 events_.pairing(identity.pairing());
-            status("Hosting at " + local_addresses() + ":" + std::to_string(port) +
+            status("Hosting at " + local_addresses() + ":" + std::to_string(listening_port) +
                    ". Share the pairing code privately with your client.");
             while (!stop_) {
                 auto s = accept_tcp(listener, 100);

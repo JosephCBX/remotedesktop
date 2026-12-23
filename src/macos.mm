@@ -347,6 +347,7 @@ class AppleDecoder {
     double _fractionX, _fractionY;
     std::thread _discovery;
     bool _discovering = false;
+    uint16_t _hostingPort = 47990;
     std::function<void(const InputDelta&)> _hostInput;
     std::vector<Discovered> _discovered;
     bool _hosting;
@@ -617,6 +618,13 @@ class AppleDecoder {
           weak.streamStatistics.stringValue = text ?: @"";
         });
     };
+    events.listening = [weak](uint16_t port) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          LanternDelegate* app = weak;
+          if (app)
+              app->_hostingPort = port;
+        });
+    };
     events.connected = [weak](bool b) {
         LanternDelegate* app = weak;
         if (app) {
@@ -854,7 +862,7 @@ class AppleDecoder {
     try {
         if (!self.pairing.stringValue.length)
             throw std::runtime_error("Start hosting to create a private connection invite.");
-        auto invite = connection_invite(self.pairing.stringValue.UTF8String);
+        auto invite = connection_invite(self.pairing.stringValue.UTF8String, _hostingPort);
         [NSPasteboard.generalPasteboard clearContents];
         [NSPasteboard.generalPasteboard setString:[NSString stringWithUTF8String:invite.c_str()]
                                           forType:NSPasteboardTypeString];

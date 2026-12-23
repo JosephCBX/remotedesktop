@@ -32,7 +32,10 @@ reach the host, check that hosting is running, that the address shown on the hos
 is on the same LAN as the client, and that neither device is on isolated guest
 Wi-Fi. On macOS, allow Lantern under **Privacy & Security → Local Network** if
 macOS asks for local network access or Lantern appears there with access disabled.
-Default signaling is TCP 47990; discovery is UDP 47989. WebRTC uses dynamically
+Default signaling is TCP 47990, with TCP 48190 as a fallback when the default
+port is occupied. An invite and discovery both carry the actual port. For manual
+entry, copy the address including its port from the host's status. Discovery
+uses UDP 47989. WebRTC uses dynamically
 selected direct UDP ports. There is no UPnP, STUN, TURN, or port forwarding.
 Discovery is untrusted; the pairing code authenticates the connection.
 

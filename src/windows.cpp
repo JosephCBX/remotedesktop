@@ -114,6 +114,7 @@ class WindowApp {
     std::unique_ptr<Engine> engine;
     std::thread discover_worker;
     bool discovering = false, joining = false;
+    uint16_t hosting_port = 47990;
     InputState input;
     bool captured = false, client_connected = false, fullscreen = false;
     int cursor_hides = 0;
@@ -265,6 +266,7 @@ class WindowApp {
         Events events;
         events.status = [this](const auto& s) { update(0, s); };
         events.pairing = [this](const auto& s) { update(1, s); };
+        events.listening = [this](uint16_t port) { update(5, std::to_string(port)); };
         events.statistics = [this](const auto& s) { update(2, s); };
         events.connected = [this](bool b) { update(3, b ? "1" : "0"); };
         engine = std::make_unique<Engine>(hooks, events);
@@ -447,7 +449,7 @@ class WindowApp {
                 break;
             }
             case ID_COPY: {
-                auto s = wide(connection_invite(text(pair)));
+                auto s = wide(connection_invite(text(pair), hosting_port));
                 if (OpenClipboard(main)) {
                     auto h = GlobalAlloc(GMEM_MOVEABLE, (s.size() + 1) * sizeof(wchar_t));
                     if (h) {
@@ -641,6 +643,8 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 const auto& host = app->discovered.front();
                 SetWindowTextW(app->ip, wide(host.ip + ":" + std::to_string(host.port)).c_str());
             }
+        } else if (u->type == 5) {
+            app->hosting_port = uint16_t(std::stoi(u->text));
         }
         return 0;
     }
