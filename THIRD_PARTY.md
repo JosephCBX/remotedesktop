@@ -6,6 +6,7 @@ No TailRemote, Moonlight, Sunshine, Apollo, or Parsec source is included.
 | Component | Purpose | Upstream license |
 |---|---|---|
 | [GStreamer](https://gstreamer.freedesktop.org/) core, base/good/bad selected plugins | Media graph, D3D11, NVENC/AMF/QSV, RTP, WebRTC, WASAPI | LGPL-2.1-or-later for the selected components; verify individual plugin metadata |
+| [GStreamer Rust RTP plugin](https://gstreamer.freedesktop.org/documentation/rsrtp/) | AV1 RTP payloading and depayloading | MPL-2.0 |
 | [GLib](https://gitlab.gnome.org/GNOME/glib) and GObject | GStreamer runtime | LGPL-2.1-or-later |
 | [OpenSSL](https://openssl-library.org/) | TLS 1.3 pairing and WebRTC DTLS dependencies | Apache-2.0 (3.x) |
 | [libnice](https://libnice.freedesktop.org/) | Direct host ICE candidates | MPL-1.1 OR LGPL-2.1 |

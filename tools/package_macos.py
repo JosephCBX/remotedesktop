@@ -1,4 +1,4 @@
-"""Relocate the Apple Silicon client and its required media libraries into an app bundle."""
+"""Relocate Lantern and its required media libraries into an Apple Silicon app bundle."""
 
 import argparse
 from collections import deque
@@ -6,12 +6,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 
 PLUGINS = (
-    "app", "audioconvert", "audioresample", "coreelements", "dtls", "nice",
-    "opus", "osxaudio", "rtp", "rtpmanager", "sctp", "srtp", "videoparsersbad",
-    "webrtc",
+    "app", "applemedia", "audioconvert", "audioresample", "audiotestsrc", "coreelements", "dtls", "nice",
+    "opus", "osxaudio", "rsrtp", "rtp", "rtpmanager", "sctp", "srtp", "videoparsersbad",
+    "videotestsrc", "webrtc",
 )
 SYSTEM_PREFIXES = ("/System/Library/", "/usr/lib/")
 
@@ -36,21 +37,31 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()
+    if args.destination.exists():
+        raise FileExistsError(args.destination)
+    with tempfile.TemporaryDirectory(dir=args.destination.parent) as staging:
+        bundle = Path(staging) / args.destination.name
+        package(args.source, bundle)
+        bundle.rename(args.destination)
+
+
+def package(source_app, destination_app):
     gst = Path(run("brew", "--prefix", "gstreamer").strip())
     nice = Path(run("brew", "--prefix", "libnice").strip())
-    contents = args.destination / "Contents"
+    contents = destination_app / "Contents"
     frameworks = contents / "Frameworks"
-    plugins = contents / "PlugIns" / "gstreamer-1.0"
+    plugins = contents / "PlugIns"
     helpers = contents / "Helpers"
-    shutil.copytree(args.source, args.destination, symlinks=True)
+    shutil.copytree(source_app, destination_app, symlinks=True)
     for folder in (frameworks, plugins, helpers):
         folder.mkdir(parents=True)
 
     executable = contents / "MacOS" / "lantern"
-    original = (args.source / "Contents" / "MacOS" / "lantern").resolve()
+    original = (source_app / "Contents" / "MacOS" / "lantern").resolve()
     pending = deque([(original, executable, False)])
     libraries = {}
     signed_files = []
+    bundled_sources = []
     executable_rpaths = rpaths(original)
 
     def add(source, destination, dylib=False):
@@ -65,6 +76,7 @@ def main():
         destination.chmod(destination.stat().st_mode | 0o700)
         pending.append((source, destination, dylib))
         signed_files.append(destination)
+        bundled_sources.append(source)
 
     for plugin in PLUGINS:
         name = f"libgst{plugin}.dylib"
@@ -134,7 +146,7 @@ def main():
     notices.mkdir()
     brew_cellar = Path(run("brew", "--cellar").strip()).resolve()
     roots = set()
-    for library in [gst.resolve(), nice.resolve(), *libraries.values()]:
+    for library in bundled_sources:
         if library.is_relative_to(brew_cellar):
             formula, version, *_ = library.relative_to(brew_cellar).parts
             roots.add((formula, version))
@@ -149,8 +161,8 @@ def main():
 
     for binary in signed_files:
         run("codesign", "--force", "--sign", "-", binary)
-    run("codesign", "--force", "--sign", "-", args.destination)
-    run("codesign", "--verify", "--deep", "--strict", args.destination)
+    run("codesign", "--force", "--sign", "-", destination_app)
+    run("codesign", "--verify", "--deep", "--strict", destination_app)
 
 
 if __name__ == "__main__":

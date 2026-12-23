@@ -5,6 +5,7 @@
 #include <iostream>
 #include <stdexcept>
 #ifdef __APPLE__
+#include "lantern/macos.hpp"
 #include <cstdlib>
 #include <filesystem>
 #include <mach-o/dyld.h>
@@ -16,9 +17,11 @@ static void configure_bundled_media() {
     if (_NSGetExecutablePath(path.data(), &size) != 0)
         return;
     auto contents = std::filesystem::canonical(path.c_str()).parent_path().parent_path();
-    auto plugins = contents / "PlugIns" / "gstreamer-1.0";
-    if (!std::filesystem::is_directory(plugins))
+    auto plugins = contents / "PlugIns";
+    if (!std::filesystem::is_directory(plugins)) {
+        setenv("GST_PLUGIN_SYSTEM_PATH_1_0", LANTERN_GST_PLUGINS_DIR, 0);
         return;
+    }
     setenv("GST_PLUGIN_SYSTEM_PATH_1_0", plugins.c_str(), 1);
     unsetenv("GST_PLUGIN_PATH");
     unsetenv("GST_PLUGIN_PATH_1_0");
@@ -142,7 +145,12 @@ int main(int argc, char** argv) {
             throw std::runtime_error("A pairing code from the host is required");
         Hooks hooks;
         hooks.headless = true;
+#ifdef __APPLE__
+        if (mode == "host")
+            hooks.inject = mac_host_input(c, true);
+#else
         hooks.inject = native_inject;
+#endif
         Events events;
         events.status = [](const auto& s) { std::cout << s << std::endl; };
         events.pairing = [](const auto& s) {

@@ -15,6 +15,13 @@ NVENC consume these textures. No raw video is mapped into CPU memory. Display
 mode changes fail the session and reconnect; there is no hidden software capture
 fallback. Desktop mode uses the established DXGI cursor-compositing source.
 
+On macOS, ScreenCaptureKit delivers completed display frames in NV12 at the
+configured output size. The app holds each pixel buffer only while GStreamer
+uses its planes. The host feeds a realtime, hardware-only VideoToolbox encoder.
+Desktop mode includes the cursor. Gaming mode excludes it and forwards relative
+mouse deltas. macOS applies remote input through Quartz events after the user
+grants Accessibility permission.
+
 Video queues retain at most one pending frame. The encoder is gated until DTLS
 connects so negotiation cannot accumulate seconds of obsolete media. Native
 renderers submit the newest available frame without waiting for a default
@@ -83,7 +90,8 @@ virtual-device forwarding is not implemented.
 
 ## Audio and loss recovery
 
-WASAPI loopback feeds stereo Opus restricted-low-delay packets. WebRTC carries
+WASAPI loopback on Windows and ScreenCaptureKit on macOS feed stereo Opus
+restricted-low-delay packets. WebRTC carries
 audio/video timing and receiver jitter handling; the sink uses the native audio
 device. Opus packet loss concealment is enabled. RTP depayloaders request a new
 keyframe and wait for an intact reference frame after loss. GOPs are bounded.

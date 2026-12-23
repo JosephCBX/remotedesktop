@@ -1,15 +1,12 @@
 # Lantern
 
-A native C++20 LAN game streaming prototype. Windows host and client; macOS
-AppKit client with VideoToolbox decoding and Metal presentation. No browser
-engine, accounts, relay, external signaling service, or internet connection is
-needed at runtime.
+A native C++20 LAN game streaming prototype with hosting and playback on Windows
+and Apple Silicon Macs. No browser engine, accounts, relay, external signaling
+service, or internet connection is needed at runtime.
 
-**Status:** Windows builds and passes real encrypted loopback video/audio/input
-tests. The macOS implementation is included but has not been compiled or tested
-on a Mac in this workspace. This is a working prototype, not a completed or
-performance-certified Moonlight replacement. See [validation](docs/validation.md)
-for measured results and remaining requirements.
+Windows and macOS pass encrypted loopback video, audio, and input-message tests.
+See [validation](docs/validation.md) for the measured results and remaining
+end-to-end tests.
 
 ## Run the current Windows build
 
@@ -67,33 +64,48 @@ drivers, or background service are needed to run Lantern. `SendInput` respects
 Windows integrity levels and applications may reject injected input. Lantern
 does not bypass anti-cheat or OS protections.
 
-## Package the macOS client
+## Run the macOS app
 
-The macOS build job in `.github/workflows/build.yml` runs on Apple Silicon and
-produces `Lantern-macOS-arm64.zip`. The archive contains `Lantern.app` with its
-media dependencies. Extract it and open `Lantern.app` on macOS 15 or later.
-The build uses an ad hoc signature. A downloaded copy may require approval in
-System Settings before its first launch. Developer ID signing and notarization
-are separate from this build.
+Extract `Lantern-macOS-arm64.zip` and open `Lantern.app` on Apple Silicon with
+macOS 15 or later. The archive contains the app and its media dependencies. It
+uses an ad hoc signature and may require first-launch approval in System Settings.
 
-## Build the macOS client from source
+1. To host, choose a monitor and click **Start hosting**. macOS requires
+   **Screen & System Audio Recording** and **Accessibility** permissions for
+   screen capture and remote control. Reopen Lantern after granting access if
+   prompted.
+2. Copy the pairing code privately to the client. On either platform, use
+   **Discover** or type the host's IPv4 address, enter the code, and click
+   **Connect**.
+3. Click the stream to capture input. **F8** releases it by default, and
+   **F11** toggles fullscreen. **Ctrl+Alt+Shift+Q** also releases input.
+
+Mac hosting uses ScreenCaptureKit for display and system audio capture and
+VideoToolbox for hardware H.264 and H.265 encoding. The Mac client uses
+VideoToolbox and Metal and offers AV1 on Macs with hardware AV1 decoding.
+To connect to a Mac host, request H.264 or H.265.
+
+## Build and package for macOS
 
 Use Xcode command-line tools and a consistent arm64 installation of GStreamer
 1.26+ and OpenSSL 3. Homebrew can provide the build dependencies:
 
 ```sh
-brew install cmake pkgconf gstreamer libnice openssl@3
-cmake -S . -B build -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+brew install cmake pkgconf gstreamer libnice-gstreamer openssl@3
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 open build/lantern.app
 ```
 
-AppKit supplies settings, GameController supplies mouse/keyboard events,
-VideoToolbox requires hardware decoding, and CVMetalTextureCache shares decoded
-IOSurface planes with Metal. H.264 and H.265 are exposed by the macOS interface.
-macOS hosting is not implemented. The packaging workflow requires an Apple
-Silicon runner. It has not been executed in this Windows workspace.
+The Apple Silicon job in `.github/workflows/build.yml` also builds the ZIP.
+To create it locally from the repository root, use a fresh output directory:
+
+```sh
+mkdir -p out/macos-release
+python3 tools/package_macos.py build/lantern.app out/macos-release/Lantern.app
+ditto -c -k --keepParent out/macos-release/Lantern.app out/macos-release/Lantern-macOS-arm64.zip
+```
 
 ## Pipeline and settings
 

@@ -10,6 +10,6 @@
 <key>CFBundleDisplayName</key><string>Lantern</string>
 <key>LSMinimumSystemVersion</key><string>@CMAKE_OSX_DEPLOYMENT_TARGET@</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSLocalNetworkUsageDescription</key><string>Discover and connect directly to your authorized LAN game host.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Host or connect to a paired Lantern game stream on your local network.</string>
 <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict></plist>

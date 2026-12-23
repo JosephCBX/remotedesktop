@@ -56,23 +56,34 @@ to establish a universal optimum.
 * Capture output: source buffers. Gaming DXGI mode emits only fresh desktop presentations; desktop mode can repeat an unchanged desktop according to its configured capture cadence. Generated patterns count generated frames.
 * Encode latency: encoder sink-to-source residency, matching PTS after accounting for the constant timestamp translation introduced by GstVideoEncoder. B-frames are disabled.
 * Decode latency: compressed decoder input to decoded output. GStreamer D3D11 output can be GPU-backed; this is not a measured display scanout or full GPU-fence completion time.
-* Submission FPS: buffers arriving at the video sink; sink render counts are separate from physical display presentation. macOS records native drawable callbacks, but that implementation is untested here.
+* Submission FPS: buffers arriving at the video sink or native drawable callbacks on macOS. Sink render counts are separate from physical display presentation.
 * Input dispatch: host receive/reconcile/injection callback execution, not client-to-host network latency or input-to-photon latency. The benchmark replaces OS injection with a counter callback.
 * Jitter/loss/RTT: WebRTC-reported values when available, otherwise n/a. Opus and video use distinct streams; raw reports preserve both.
 * Quantiles use actual retained samples (up to 16,384), nearest-rank p50/p95/p99. No one-way network delay or total pipeline latency is inferred by adding unrelated measurements.
 
+## macOS validation
+
+On Apple Silicon with macOS 15.6.1, the extracted, ad hoc–signed app passed the
+signaling and discovery self-test. Three-second 720p60 encrypted loopback runs
+decoded video and audio and received input snapshots with H.264 and H.265
+synthetic sources. A live H.264 ScreenCaptureKit run also decoded 117 frames and
+1,088 audio buffers and received 2,536 input callbacks. These runs use a local
+headless client and count callbacks in place of posting OS input.
+The native VideoToolbox decoder also produced IOSurface frames from generated
+H.264, H.265, and RTP AV1 samples on a Mac with hardware AV1 support.
+
 ## Incomplete requirements / next validation
 
-* Build and test the AppKit/VideoToolbox/Metal client on a real Apple Silicon Mac, including 240 Hz presentation, GameController raw mouse fidelity and A/V synchronization.
+* Validate AppKit/Metal physical display presentation at 240 Hz, GameController raw mouse fidelity, Quartz input in games, and A/V synchronization.
 * Two-machine Ethernet/Wi-Fi latency, packet-loss, reconnection and congestion tests; sustained 500 Mbps throughput; monitor refresh and true input-to-display measurement with suitable external instrumentation.
 * Host gaming impact, process/system CPU/GPU/RAM utilization, process crash recovery and long-duration profiling are not yet measured.
 * Game controller forwarding, configurable FEC/deadline-aware RTX policy, full-range / 4:4:4 / HDR negotiation, persistent trusted-client management, multi-client hosting and complete telemetry are not implemented.
-* AV1 requires detected compatible hardware and is untested on this RTX-class encoder. AMD AMF and Intel QSV selection are implemented but untested. macOS currently exposes H.264/H.265.
-* Native UI settings are deliberately small: custom resolutions, encoder presets and experimental auto bitrate are CLI settings. The macOS overlay still needs a user toggle and native packaging/signing.
+* AV1 requires compatible hardware and is untested on the Windows RTX-class encoder. AMD AMF and Intel QSV selection are implemented but untested. Mac hosts use H.264 or H.265.
+* Custom resolutions and experimental auto bitrate are CLI settings. The Mac archive uses ad hoc signing. Developer ID signing and notarization remain release steps.
 * Windows multi-monitor desktop absolute-coordinate mapping and uncommon keyboard keys/layouts need refinement. Standard relative gaming movement and common HID keys are implemented.
 * Dedicated hardware render pacing and old-frame rejection across every internal WebRTC queue need further profiling. The prototype has explicit one-frame queues but is not a proven hard real-time system.
 * Transport architecture comparison against a separately implemented SRTP/UDP stack has not been run. WebRTC is a measured functional baseline, not a demonstrated universal optimum.
 
 ## Reproduce / extend
 
-Use `tools/benchmark.py` for the matrix; run again with `--preset p4` or `--codec h265`. Use `--live-capture` for real DXGI frames. Run host and native client on separate machines for gameplay tests, and record display refresh, codec, bitrate, actual stage rates, RTT/loss, driver versions and monitor mode with every report. Test a genuinely updating 240 Hz host scene rather than a static desktop. Record a direct-play baseline before comparing game impact.
+Use `tools/benchmark.py` for the matrix. Repeat with `--codec h265` or with `--preset p4` on NVENC. Use `--live-capture` for real DXGI or ScreenCaptureKit frames. Run the host and native client on separate machines for gameplay tests, and record display refresh, codec, bitrate, actual stage rates, RTT/loss, driver versions and monitor mode with every report. Use a genuinely updating 240 Hz host scene and record a direct-play baseline before comparing game impact.

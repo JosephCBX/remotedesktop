@@ -1,8 +1,7 @@
 #include "lantern/media.hpp"
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 #include "lantern/capture.hpp"
 #else
-// Hosts are Windows-only. Keep the member's type complete on client platforms.
 namespace lantern {
 class FreshCapture {};
 } // namespace lantern
@@ -31,6 +30,14 @@ static std::string queue(const std::string& name) {
            " leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0";
 }
 static std::string select_encoder(const Config& c) {
+#ifdef __APPLE__
+    if (c.encoder != "auto" || c.codec == "av1")
+        throw std::runtime_error("Mac hosting supports H.264 and H.265 with the automatic hardware encoder");
+    auto name = "vtenc_" + c.codec + "_hw";
+    if (exists(name))
+        return name;
+    throw std::runtime_error("Missing VideoToolbox hardware encoder: " + name);
+#else
     for (auto vendor : {"nv", "amf", "qsv"}) {
         if (c.encoder != "auto" && c.encoder != vendor)
             continue;
@@ -41,6 +48,7 @@ static std::string select_encoder(const Config& c) {
     throw std::runtime_error("No compatible hardware " + c.codec +
                              " encoder found. Install GPU drivers and GStreamer "
                              "nvcodec/amfcodec/qsv plugins. No software fallback is used.");
+#endif
 }
 static GstElement* parse(const std::string& text, bool bin = false) {
     GError* e = nullptr;
@@ -66,6 +74,18 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
             "webrtcbin name=peer bundle-policy=max-bundle latency=" + std::to_string(c.jitter_ms);
         if (host) {
             encoder_name_ = select_encoder(c);
+#ifdef __APPLE__
+            if (c.test) {
+                text += " videotestsrc is-live=true pattern=ball ! video/x-raw,format=NV12"
+                        ",framerate=" + std::to_string(c.fps) + "/1,width=" +
+                        std::to_string(c.width ? c.width : 1920) + ",height=" +
+                        std::to_string(c.height ? c.height : 1080);
+            } else {
+                text += " appsrc name=fresh_capture is-live=true format=time block=false "
+                        "max-buffers=1 max-bytes=0 leaky-type=downstream";
+            }
+            text += " ! identity name=capture_out";
+#else
             std::string source =
                 c.test     ? "d3d11testsrc is-live=true pattern=ball"
                 : c.gaming ? "appsrc name=fresh_capture is-live=true format=time block=false "
@@ -80,6 +100,7 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
                     "video/x-raw(memory:D3D11Memory),format=NV12";
             if (c.width)
                 text += ",width=" + std::to_string(c.width) + ",height=" + std::to_string(c.height);
+#endif
             text += " ! " + queue("capture_queue") +
                     " ! valve name=video_gate drop=true drop-mode=forward-sticky-events ! " +
                     encoder_name_ + " name=encoder ! " + c.codec + "parse name=parser";
@@ -94,11 +115,14 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
                                                     : "AV1") +
                     ",payload=96 ! peer.";
             if (c.audio) {
-                text +=
-                    " " +
-                    std::string(c.test ? "audiotestsrc is-live=true volume=0.03"
-                                       : "wasapi2src loopback=true low-latency=true") +
-                    " ! valve name=audio_gate drop=true drop-mode=forward-sticky-events ! "
+                text += c.test ? " audiotestsrc is-live=true volume=0.03" :
+#ifdef __APPLE__
+                    " appsrc name=system_audio is-live=true format=time block=false "
+                    "max-buffers=4 max-bytes=0 leaky-type=downstream";
+#else
+                    " wasapi2src loopback=true low-latency=true";
+#endif
+                text += " ! valve name=audio_gate drop=true drop-mode=forward-sticky-events ! "
                     "audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! opusenc "
                     "audio-type=restricted-lowdelay frame-size=2.5 bitrate=128000 ! rtpopuspay "
                     "pt=97 ! application/x-rtp,media=audio,encoding-name=OPUS,payload=97 ! peer.";
@@ -153,6 +177,10 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
             if (!c.test && c.gaming)
                 fresh_capture_ = std::make_unique<FreshCapture>(
                     c, pipeline_, [this](const std::string& e) { fail(e); });
+#elif defined(__APPLE__)
+            if (!c.test)
+                fresh_capture_ = std::make_unique<FreshCapture>(
+                    c, pipeline_, [this](const std::string& e) { fail(e); });
 #endif
             encoder_ = gst_bin_get_by_name(GST_BIN(pipeline_), "encoder");
             setting(encoder_, "bitrate", std::to_string(active_bitrate_));
@@ -173,6 +201,10 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
                 setting(encoder_, "usage", "ultra-low-latency");
                 setting(encoder_, "rate-control", "cbr");
                 setting(encoder_, "pre-analysis", "false");
+            } else if (encoder_name_.starts_with("vtenc_")) {
+                setting(encoder_, "realtime", "true");
+                setting(encoder_, "allow-frame-reordering", "false");
+                setting(encoder_, "max-keyframe-interval", std::to_string(c.fps));
             } else {
                 setting(encoder_, "rate-control", "cbr");
                 setting(encoder_, "low-latency", "true");
@@ -223,6 +255,7 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
         if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
             throw std::runtime_error("Pipeline failed to start");
     } catch (...) {
+        fresh_capture_.reset();
         if (pipeline_)
             gst_element_set_state(pipeline_, GST_STATE_NULL);
         if (encoder_)
@@ -507,11 +540,14 @@ void Media::incoming_pad(GstPad* pad) {
                                               : "d3d11videosink name=video_sink sync=false "
                                                 "qos=true enable-navigation-events=false");
 #elif defined(__APPLE__)
-        branch += "video/x-" + config_.codec + ",alignment=au,stream-format=" +
-                  std::string(config_.codec == "h264"   ? "avc"
-                              : config_.codec == "h265" ? "hvc1"
-                                                        : "obu-stream") +
-                  " ! appsink name=video_sink sync=false max-buffers=1 drop=true emit-signals=true";
+        if (hooks_.headless)
+            branch += "vtdec_hw name=decoder ! " + queue("render_queue") +
+                      " ! fakesink name=video_sink sync=false";
+        else
+            branch += std::string(config_.codec == "av1" ? "video/x-av1,alignment=tu,stream-format=obu-stream"
+                                : config_.codec == "h264" ? "video/x-h264,alignment=au,stream-format=avc"
+                                                          : "video/x-h265,alignment=au,stream-format=hvc1") +
+                      " ! appsink name=video_sink sync=false max-buffers=1 drop=true emit-signals=true";
 #else
         branch += "decodebin name=decoder ! fakesink name=video_sink sync=false";
 #endif
@@ -538,18 +574,19 @@ void Media::incoming_pad(GstPad* pad) {
             gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(video_sink_),
                                                 hooks_.video_handle);
 #elif defined(__APPLE__)
-        g_signal_connect(video_sink_, "new-sample",
-                         G_CALLBACK(+[](GstAppSink* sink, gpointer u) -> GstFlowReturn {
-                             auto* m = static_cast<Media*>(u);
-                             auto* sample = gst_app_sink_pull_sample(sink);
-                             if (!sample)
-                                 return GST_FLOW_EOS;
-                             if (m->hooks_.video)
-                                 m->hooks_.video(sample);
-                             gst_sample_unref(sample);
-                             return GST_FLOW_OK;
-                         }),
-                         this);
+        if (!hooks_.headless)
+            g_signal_connect(video_sink_, "new-sample",
+                             G_CALLBACK(+[](GstAppSink* sink, gpointer u) -> GstFlowReturn {
+                                 auto* m = static_cast<Media*>(u);
+                                 auto* sample = gst_app_sink_pull_sample(sink);
+                                 if (!sample)
+                                     return GST_FLOW_EOS;
+                                 if (m->hooks_.video)
+                                     m->hooks_.video(sample);
+                                 gst_sample_unref(sample);
+                                 return GST_FLOW_OK;
+                             }),
+                             this);
 #endif
         auto* decoder = gst_bin_get_by_name(GST_BIN(bin), "decoder");
         if (decoder) {
@@ -630,9 +667,8 @@ void Media::tick() {
             }
         }
         gates_open_ = true;
-#ifdef _WIN32
-        // Preserve the initial full desktop image even if the host is idle.
-        // Starting duplication reads only after DTLS avoids dropping it at the gate.
+#if defined(_WIN32) || defined(__APPLE__)
+        // Keep the first display frame even when the desktop remains idle.
         if (fresh_capture_)
             fresh_capture_->start();
 #endif
@@ -803,7 +839,9 @@ std::string Media::capabilities() {
                    "d3d11screencapturesrc", "nvd3d11h264enc", "nvd3d11h265enc", "nvd3d11av1enc",
                    "amfh264enc", "qsvh264enc", "d3d11h264dec", "d3d11h265dec", "d3d11av1dec",
                    "wasapi2src", "opusenc", "opusdec", "h264parse", "h265parse", "rtph264depay",
-                   "rtph265depay", "rtpopusdepay", "osxaudiosink", "appsink"})
+                   "rtph265depay", "rtpopusdepay", "osxaudiosink", "appsink",
+                   "vtenc_h264_hw", "vtenc_h265_hw", "vtdec_hw", "videotestsrc", "audiotestsrc",
+                   "av1parse", "rtpav1depay"})
         s << n << ": " << (exists(n) ? "available" : "unavailable") << '\n';
     return s.str();
 }
