@@ -1,0 +1,50 @@
+name: Native build
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  core:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DLANTERN_APP=OFF
+      - run: cmake --build build --config Release
+      - run: ctest --test-dir build -C Release --output-on-failure
+  macos-client:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install gstreamer libnice openssl@3 pkgconf
+      - run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
+          -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+      - run: cmake --build build --config Release
+      - run: ctest --test-dir build --output-on-failure
+      - name: Package the Apple Silicon client
+        run: |
+          mkdir -p dist
+          python3 tools/package_macos.py build/lantern.app dist/Lantern.app
+          ditto -c -k --keepParent dist/Lantern.app dist/Lantern-macOS-arm64.zip
+      - name: Verify the extracted package with bundled plug-ins
+        run: |
+          mkdir -p "$RUNNER_TEMP/lantern-client-smoke"
+          ditto -x -k dist/Lantern-macOS-arm64.zip "$RUNNER_TEMP/lantern-client-smoke"
+          app="$RUNNER_TEMP/lantern-client-smoke/Lantern.app"
+          codesign --verify --deep --strict "$app"
+          test "$(lipo -archs "$app/Contents/MacOS/lantern")" = arm64
+          export GST_REGISTRY_1_0="$RUNNER_TEMP/lantern-client-smoke/registry.bin"
+          "$app/Contents/MacOS/lantern" --self-test
+          "$app/Contents/MacOS/lantern" --capabilities > "$RUNNER_TEMP/lantern-client-smoke/capabilities.txt"
+          cat "$RUNNER_TEMP/lantern-client-smoke/capabilities.txt"
+          for element in webrtcbin nicesrc nicesink dtlsenc srtpenc sctpenc h264parse h265parse rtph264depay rtph265depay rtpopusdepay opusdec osxaudiosink appsink; do
+            grep -Fx "$element: available" "$RUNNER_TEMP/lantern-client-smoke/capabilities.txt"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lantern-macOS-arm64
+          path: dist/Lantern-macOS-arm64.zip
+          if-no-files-found: error
