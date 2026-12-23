@@ -17,16 +17,21 @@ From this checkout:
 ```
 
 1. On the host, choose a monitor and click **Start hosting**.
-2. Copy the generated pairing code privately to the client. It contains a host
-   certificate fingerprint and a random authorization token. Anyone with it can
-   control that hosting session. Restart hosting to revoke it.
-3. On the client, use **Discover** or enter the host's IPv4 address, paste the
-   code, choose stream settings, and click **Connect**. One client is supported.
+2. Click **Copy invite**. Send the invite privately to the client. It includes
+   the host address, port and pairing code. Restart hosting to revoke the invite.
+3. On the client, click **Paste invite**, then **Connect**. This works without
+   discovery. You can also use **Refresh hosts** or enter the host's IPv4 address
+   and the raw pairing code. One client is supported.
 4. Click the stream to capture gaming input. **F8** releases it; select F9 or
    F10 to change this. **Ctrl+Alt+Shift+Q** also releases it. **F11** toggles
    fullscreen. Focus loss and disconnect release all injected keys/buttons.
 
 Allow the application through the OS firewall on your private LAN if needed.
+If discovery shows no hosts, try the invite first. If Lantern reports it cannot
+reach the host, check that hosting is running, that the address shown on the host
+is on the same LAN as the client, and that neither device is on isolated guest
+Wi-Fi. On macOS, allow Lantern under **Privacy & Security → Local Network** if
+macOS asks for local network access or Lantern appears there with access disabled.
 Default signaling is TCP 47990; discovery is UDP 47989. WebRTC uses dynamically
 selected direct UDP ports. There is no UPnP, STUN, TURN, or port forwarding.
 Discovery is untrusted; the pairing code authenticates the connection.
@@ -74,9 +79,9 @@ uses an ad hoc signature and may require first-launch approval in System Setting
    **Screen & System Audio Recording** and **Accessibility** permissions for
    screen capture and remote control. Reopen Lantern after granting access if
    prompted.
-2. Copy the pairing code privately to the client. On either platform, use
-   **Discover** or type the host's IPv4 address, enter the code, and click
-   **Connect**.
+2. To connect from the Mac, click **Paste invite** and then **Connect**. For an
+   older host that only shows a pairing code, enter its IPv4 address and paste
+   the pairing code. **Refresh hosts** is optional.
 3. Click the stream to capture input. **F8** releases it by default, and
    **F11** toggles fullscreen. **Ctrl+Alt+Shift+Q** also releases input.
 

@@ -43,6 +43,13 @@ struct Discovered {
     std::string ip, name;
     uint16_t port;
 };
+struct ConnectionDetails {
+    std::string ip, pairing;
+    uint16_t port;
+};
+ConnectionDetails connection_details(const std::string& address, const std::string& code,
+                                     uint16_t default_port = 47990);
+std::string connection_invite(const std::string& code, uint16_t port = 47990);
 std::vector<Discovered> discover(int timeout_ms = 600, bool loopback_only = false);
 void discovery_server(std::atomic<bool>& stop, uint16_t port, bool loopback_only = false);
 std::string local_addresses();

@@ -50,7 +50,8 @@ Engine::Counters Engine::counters() {
     return {count(media_->captured), count(media_->encoded), count(media_->decoded),
             count(media_->decoded_audio)};
 }
-void Engine::session(TlsConnection& tls, bool host, Config c, std::string token) {
+void Engine::session(TlsConnection& tls, bool host, Config c, std::string token,
+                     bool* ever_connected) {
     uint64_t deadline = now_us() + 10000000, last_received = now_us(), last_ping = 0,
              last_stats = 0;
     bool authorized = false, notified = false;
@@ -68,11 +69,14 @@ void Engine::session(TlsConnection& tls, bool host, Config c, std::string token)
         while (!stop_) {
             for (const auto& [type, body] : tls.pump()) {
                 last_received = now_us();
+                if (!host && type == 'E')
+                    throw std::runtime_error("Host reported: " + body);
                 if (!authorized) {
                     if (host) {
                         auto p = body.find('\n');
                         if (type != 'H' || p != 64 || !constant_equal(body.substr(0, p), token))
-                            throw std::runtime_error("Client authorization rejected");
+                            throw std::runtime_error(
+                                "Pairing was rejected. Copy a fresh invite from the host.");
                         auto requested = Config::parse(body.substr(p + 1));
                         requested.monitor = c.monitor;
                         requested.test = c.test;
@@ -100,8 +104,7 @@ void Engine::session(TlsConnection& tls, bool host, Config c, std::string token)
                     if (events_.statistics)
                         events_.statistics("Host:\n" + body + "\n\nClient:\n" +
                                            media->statistics());
-                } else if (type == 'E')
-                    throw std::runtime_error(body);
+                }
             }
             auto t = now_us();
             if (t - last_received > 5000000)
@@ -112,6 +115,8 @@ void Engine::session(TlsConnection& tls, bool host, Config c, std::string token)
                 media->tick();
                 if (!notified && media->connected()) {
                     notified = true;
+                    if (ever_connected)
+                        *ever_connected = true;
                     status("Connected over encrypted LAN media");
                     if (events_.connected)
                         events_.connected(true);
@@ -143,10 +148,12 @@ void Engine::session(TlsConnection& tls, bool host, Config c, std::string token)
         media.reset();
         if (events_.connected)
             events_.connected(false);
-        try {
-            tls.send('E', e.what());
-            tls.pump();
-        } catch (...) {
+        if (host) {
+            try {
+                tls.send('E', e.what());
+                tls.pump();
+            } catch (...) {
+            }
         }
         throw;
     }
@@ -201,17 +208,18 @@ void Engine::connect(const std::string& ip, const std::string& pairing, Config c
     stop_ = false;
     worker_ = std::thread([this, ip, pairing, c, port, reconnect] {
         int attempts = 0;
+        bool ever_connected = false;
         while (!stop_) {
             try {
                 status(attempts ? "Reconnecting..." : "Connecting...");
                 auto s = connect_tcp(ip, port);
                 TlsConnection tls(s, nullptr, pairing);
-                session(tls, false, c, pairing.substr(65));
-                if (!reconnect)
+                session(tls, false, c, pairing.substr(65), &ever_connected);
+                if (!reconnect || !ever_connected)
                     break;
             } catch (const std::exception& e) {
                 status(e.what());
-                if (!reconnect)
+                if (!reconnect || !ever_connected)
                     break;
             }
             if (++attempts > 5) {
@@ -294,6 +302,22 @@ int benchmark(const Config& config, int seconds, const std::string& output) {
 int self_test() {
     // Validate real TLS handshakes and framing, certificate pin rejection, and token comparison.
     Identity identity;
+    const auto invite = "lantern://192.168.1.8:48000/" + identity.pairing();
+    auto details = connection_details("192.168.1.9", "\r\n" + invite + "\n");
+    if (details.ip != "192.168.1.8" || details.port != 48000 ||
+        details.pairing != identity.pairing())
+        throw std::runtime_error("Connection invite self-test failed");
+    auto legacy = connection_details(" 192.168.1.9 ", identity.pairing());
+    if (legacy.ip != "192.168.1.9" || legacy.port != 47990)
+        throw std::runtime_error("Manual pairing self-test failed");
+    bool invalid_port_rejected = false;
+    try {
+        connection_details("192.168.1.9:48000oops", identity.pairing());
+    } catch (const std::runtime_error&) {
+        invalid_port_rejected = true;
+    }
+    if (!invalid_port_rejected)
+        throw std::runtime_error("Malformed invite port was accepted");
     auto listener = listen_tcp(47992, true);
     std::string server_error;
     std::atomic<bool> done = false;

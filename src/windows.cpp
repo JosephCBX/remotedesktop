@@ -94,7 +94,8 @@ enum {
     ID_AUDIO,
     ID_GAMING,
     ID_OVERLAY,
-    ID_RELEASE
+    ID_RELEASE,
+    ID_PASTE_INVITE
 };
 struct Update {
     int type;
@@ -112,6 +113,7 @@ class WindowApp {
            field = CreateSolidBrush(RGB(30, 35, 43));
     std::unique_ptr<Engine> engine;
     std::thread discover_worker;
+    bool discovering = false, joining = false;
     InputState input;
     bool captured = false, client_connected = false, fullscreen = false;
     int cursor_hides = 0;
@@ -120,12 +122,47 @@ class WindowApp {
     std::vector<Discovered> discovered;
     HWND control(const wchar_t* cls, const wchar_t* label, int x, int y, int w, int h, int id = 0,
                  DWORD style = 0) {
+        if (std::wstring_view(cls) == L"BUTTON" && (style & BS_TYPEMASK) == BS_PUSHBUTTON)
+            style |= BS_OWNERDRAW;
         auto c = CreateWindowExW(std::wstring(cls) == L"EDIT" ? WS_EX_CLIENTEDGE : 0, cls, label,
                                  WS_CHILD | WS_VISIBLE | style, x, y, w, h, main,
                                  reinterpret_cast<HMENU>(intptr_t(id)), GetModuleHandleW(nullptr),
                                  nullptr);
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         return c;
+    }
+    void draw_button(const DRAWITEMSTRUCT& item) {
+        const bool primary = item.CtlID == ID_CONNECT || item.CtlID == ID_HOST ||
+                             item.CtlID == ID_PASTE_INVITE || item.CtlID == ID_COPY;
+        const bool disabled = item.itemState & ODS_DISABLED;
+        const bool pressed = item.itemState & ODS_SELECTED;
+        const COLORREF fill = disabled  ? RGB(30, 35, 43)
+                              : primary ? (pressed ? RGB(28, 104, 94) : RGB(36, 125, 111))
+                                        : (pressed ? RGB(47, 55, 70) : RGB(35, 42, 54));
+        FillRect(item.hDC, &item.rcItem, background);
+        auto brush = CreateSolidBrush(fill);
+        auto pen =
+            CreatePen(PS_SOLID, 1, primary && !disabled ? RGB(87, 168, 149) : RGB(61, 72, 88));
+        auto previous_brush = SelectObject(item.hDC, brush);
+        auto previous_pen = SelectObject(item.hDC, pen);
+        const RECT box = item.rcItem;
+        RoundRect(item.hDC, box.left, box.top, box.right, box.bottom, 10, 10);
+        SelectObject(item.hDC, previous_pen);
+        SelectObject(item.hDC, previous_brush);
+        DeleteObject(pen);
+        DeleteObject(brush);
+        SetBkMode(item.hDC, TRANSPARENT);
+        SetTextColor(item.hDC, disabled ? RGB(151, 159, 172) : RGB(250, 252, 255));
+        auto previous_font = SelectObject(item.hDC, font);
+        wchar_t caption[100]{};
+        GetWindowTextW(item.hwndItem, caption, int(std::size(caption)));
+        RECT drawing = box;
+        DrawTextW(item.hDC, caption, -1, &drawing, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        SelectObject(item.hDC, previous_font);
+        if (item.itemState & ODS_FOCUS) {
+            InflateRect(&drawing, -4, -4);
+            DrawFocusRect(item.hDC, &drawing);
+        }
     }
     void label(const wchar_t* s, int x, int y, int w = 170) { control(L"STATIC", s, x, y, w, 24); }
     HWND combo(const std::vector<std::wstring>& values, int selected, int x, int y, int w, int id) {
@@ -168,26 +205,27 @@ class WindowApp {
                                  DEFAULT_PITCH, L"Segoe UI");
         auto title = control(L"STATIC", L"LANTERN", 26, 20, 300, 38);
         SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(title_font), TRUE);
-        label(L"Direct LAN game streaming", 26, 62, 400);
-        label(L"HOST", 26, 104);
+        label(L"Play on another device over your local network", 26, 62, 680);
+        label(L"HOST ON THIS PC", 26, 104, 250);
         control(L"BUTTON", L"Start hosting", 26, 132, 155, 34, ID_HOST, WS_TABSTOP);
         control(L"BUTTON", L"Stop", 193, 132, 100, 34, ID_STOP, WS_TABSTOP);
-        label(L"Pairing code", 26, 180);
-        pair = control(L"EDIT", L"Start hosting to generate a pairing code", 26, 206, 650, 30, 0,
-                       ES_READONLY | ES_AUTOHSCROLL);
-        control(L"BUTTON", L"Copy", 690, 206, 100, 30, ID_COPY, WS_TABSTOP);
-        label(L"CLIENT", 26, 254);
+        pair = control(L"EDIT", L"", 26, 206, 580, 30, 0, ES_READONLY | ES_AUTOHSCROLL);
+        label(L"Start hosting, then send your private invite to the other device.", 26, 180, 720);
+        control(L"BUTTON", L"Copy invite", 624, 206, 166, 30, ID_COPY, WS_TABSTOP);
+        EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
+        label(L"CONNECT TO A HOST", 26, 254, 250);
         hosts = control(L"COMBOBOX", L"", 26, 282, 420, 180, 0,
                         CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP);
-        control(L"BUTTON", L"Discover", 460, 282, 110, 30, ID_DISCOVER, WS_TABSTOP);
-        label(L"Host IPv4 address", 26, 328);
+        control(L"BUTTON", L"Refresh hosts", 460, 282, 130, 30, ID_DISCOVER, WS_TABSTOP);
+        control(L"BUTTON", L"Paste invite", 624, 282, 166, 30, ID_PASTE_INVITE, WS_TABSTOP);
+        label(L"Host address (manual)", 26, 328, 256);
         ip = control(L"EDIT", L"", 26, 354, 250, 30, 0, ES_AUTOHSCROLL | WS_TABSTOP);
-        label(L"Host pairing code", 298, 328);
+        label(L"Invite or pairing code", 298, 328, 450);
         code =
             control(L"EDIT", L"", 298, 354, 492, 30, 0, ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP);
         control(L"BUTTON", L"Connect", 26, 398, 155, 34, ID_CONNECT, WS_TABSTOP);
         control(L"BUTTON", L"Disconnect", 193, 398, 155, 34, ID_DISCONNECT, WS_TABSTOP);
-        label(L"STREAM", 26, 458);
+        label(L"STREAM SETTINGS", 26, 458, 250);
         label(L"Resolution", 26, 488);
         label(L"FPS", 270, 488);
         label(L"Codec", 402, 488);
@@ -236,6 +274,7 @@ class WindowApp {
         SendMessageW(stream_stats, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         SetLayeredWindowAttributes(stream_stats, 0, 220, LWA_ALPHA);
         SetTimer(main, 1, 20, nullptr);
+        command(ID_DISCOVER);
     }
     bool held(unsigned usage) { return (input.keys[usage / 8] & (1 << (usage % 8))) != 0; }
     void transmit(bool reliable) {
@@ -377,49 +416,95 @@ class WindowApp {
             switch (id) {
             case ID_HOST:
                 unlock();
+                joining = false;
+                ShowWindow(stream, SW_HIDE);
+                SetWindowTextW(pair, L"");
+                EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
+                SetWindowTextW(status, L"Starting the host…");
                 engine->host(config());
                 break;
             case ID_STOP:
             case ID_DISCONNECT:
                 unlock();
                 engine->stop();
+                joining = false;
+                SetWindowTextW(pair, L"");
+                EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
                 client_connected = false;
                 ShowWindow(stream, SW_HIDE);
                 SetWindowTextW(status, L"Stopped");
                 break;
             case ID_CONNECT: {
-                unlock();
                 auto c = config();
+                auto details = connection_details(text(ip), text(code));
+                unlock();
+                joining = true;
                 input = InputState{};
                 input.gaming = c.gaming;
-                ShowWindow(stream, SW_SHOW);
-                engine->connect(text(ip), text(code), c);
+                SetWindowTextW(pair, L"");
+                EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
+                engine->connect(details.ip, details.pairing, c, details.port);
                 break;
             }
             case ID_COPY: {
-                auto s = wide(text(pair));
+                auto s = wide(connection_invite(text(pair)));
                 if (OpenClipboard(main)) {
-                    EmptyClipboard();
                     auto h = GlobalAlloc(GMEM_MOVEABLE, (s.size() + 1) * sizeof(wchar_t));
                     if (h) {
                         auto* p = GlobalLock(h);
-                        memcpy(p, s.c_str(), (s.size() + 1) * sizeof(wchar_t));
-                        GlobalUnlock(h);
-                        SetClipboardData(CF_UNICODETEXT, h);
+                        if (p) {
+                            memcpy(p, s.c_str(), (s.size() + 1) * sizeof(wchar_t));
+                            GlobalUnlock(h);
+                            EmptyClipboard();
+                            if (SetClipboardData(CF_UNICODETEXT, h)) {
+                                h = nullptr;
+                                SetWindowTextW(
+                                    status,
+                                    L"Invite copied. Paste it into Lantern on the other device.");
+                            }
+                        }
+                        if (h)
+                            GlobalFree(h);
                     }
                     CloseClipboard();
                 }
                 break;
             }
+            case ID_PASTE_INVITE: {
+                std::wstring value;
+                if (OpenClipboard(main)) {
+                    if (auto data = GetClipboardData(CF_UNICODETEXT)) {
+                        if (auto* contents = static_cast<const wchar_t*>(GlobalLock(data))) {
+                            value.assign(contents,
+                                         wcsnlen(contents, GlobalSize(data) / sizeof(wchar_t)));
+                            GlobalUnlock(data);
+                        }
+                    }
+                    CloseClipboard();
+                }
+                auto details = connection_details(text(ip), narrow(value));
+                SetWindowTextW(ip, wide(details.ip + ":" + std::to_string(details.port)).c_str());
+                SetWindowTextW(code, wide(details.pairing).c_str());
+                SetWindowTextW(status, L"Invite loaded. Select Connect to start streaming.");
+                SetFocus(GetDlgItem(main, ID_CONNECT));
+                break;
+            }
             case ID_DISCOVER:
+                if (discovering)
+                    break;
                 if (discover_worker.joinable())
                     discover_worker.join();
+                discovering = true;
+                EnableWindow(GetDlgItem(main, ID_DISCOVER), FALSE);
                 discover_worker = std::thread([this] {
-                    auto list = discover();
-                    std::ostringstream s;
-                    for (const auto& h : list)
-                        s << h.ip << ' ' << h.port << ' ' << h.name << '\n';
-                    update(4, s.str());
+                    try {
+                        std::ostringstream s;
+                        for (const auto& h : discover(1000))
+                            s << h.ip << ' ' << h.port << ' ' << h.name << '\n';
+                        update(4, s.str());
+                    } catch (const std::exception&) {
+                        update(4, "");
+                    }
                 });
                 break;
             case ID_GAMING:
@@ -482,11 +567,21 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
         return DefWindowProcW(h, msg, w, l);
     }
     switch (msg) {
+    case WM_DRAWITEM: {
+        const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(l);
+        if (item.CtlType == ODT_BUTTON) {
+            app->draw_button(item);
+            return TRUE;
+        }
+        break;
+    }
     case WM_COMMAND:
         if (HIWORD(w) == CBN_SELCHANGE && reinterpret_cast<HWND>(l) == app->hosts) {
             auto i = SendMessageW(app->hosts, CB_GETCURSEL, 0, 0);
-            if (i >= 0 && size_t(i) < app->discovered.size())
-                SetWindowTextW(app->ip, wide(app->discovered[i].ip).c_str());
+            if (i >= 0 && size_t(i) < app->discovered.size()) {
+                const auto& host = app->discovered[i];
+                SetWindowTextW(app->ip, wide(host.ip + ":" + std::to_string(host.port)).c_str());
+            }
         } else if (HIWORD(w) == BN_CLICKED)
             app->command(LOWORD(w));
         return 0;
@@ -506,18 +601,25 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
         std::unique_ptr<Update> u(reinterpret_cast<Update*>(l));
         if (u->type == 0)
             SetWindowTextW(app->status, wide(u->text).c_str());
-        else if (u->type == 1)
+        else if (u->type == 1) {
             SetWindowTextW(app->pair, wide(u->text).c_str());
-        else if (u->type == 2) {
+            EnableWindow(GetDlgItem(h, ID_COPY), TRUE);
+        } else if (u->type == 2) {
             SetWindowTextW(app->stats, wide(u->text).c_str());
             SetWindowTextW(app->stream_stats, wide(u->text).c_str());
             if (SendMessageW(app->overlay, BM_GETCHECK, 0, 0) == BST_CHECKED)
                 SetWindowPos(app->stream_stats, HWND_TOP, 10, 10, 1050, 138, SWP_SHOWWINDOW);
         } else if (u->type == 3) {
-            app->client_connected = u->text == "1";
-            if (!app->client_connected)
+            app->client_connected = app->joining && u->text == "1";
+            if (app->client_connected)
+                ShowWindow(app->stream, SW_SHOW);
+            else {
                 app->unlock();
+                ShowWindow(app->stream, SW_HIDE);
+            }
         } else if (u->type == 4) {
+            app->discovering = false;
+            EnableWindow(GetDlgItem(h, ID_DISCOVER), TRUE);
             app->discovered.clear();
             SendMessageW(app->hosts, CB_RESETCONTENT, 0, 0);
             std::istringstream s(u->text);
@@ -529,8 +631,16 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 auto label = wide(name + "  " + ip);
                 SendMessageW(app->hosts, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
             }
-            if (app->discovered.empty())
-                SetWindowTextW(app->status, L"No hosts found. Enter a LAN IPv4 address manually.");
+            if (app->discovered.empty()) {
+                SendMessageW(
+                    app->hosts, CB_ADDSTRING, 0,
+                    reinterpret_cast<LPARAM>(L"No hosts found · Paste an invite to connect"));
+                SendMessageW(app->hosts, CB_SETCURSEL, 0, 0);
+            } else if (text(app->ip).empty()) {
+                SendMessageW(app->hosts, CB_SETCURSEL, 0, 0);
+                const auto& host = app->discovered.front();
+                SetWindowTextW(app->ip, wide(host.ip + ":" + std::to_string(host.port)).c_str());
+            }
         }
         return 0;
     }

@@ -1,5 +1,6 @@
 #include "lantern/net.hpp"
 #include <algorithm>
+#include <charconv>
 #include <csignal>
 #include <cstring>
 #include <openssl/err.h>
@@ -8,11 +9,14 @@
 #include <stdexcept>
 #include <thread>
 #ifdef _WIN32
+#include <iphlpapi.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -119,11 +123,15 @@ Socket connect_tcp(const std::string& ip, uint16_t port) {
     if (inet_pton(AF_INET, ip.c_str(), &a.sin_addr) != 1)
         throw std::runtime_error("Enter a numeric IPv4 LAN address");
     Socket s = static_cast<Socket>(socket(AF_INET, SOCK_STREAM, 0));
+    if (s == invalid_socket)
+        throw std::runtime_error("Cannot open a connection. Check local network access.");
     nonblocking(s, true);
     connect(native(s), reinterpret_cast<sockaddr*>(&a), sizeof(a));
-    fd_set f;
+    fd_set f, exceptions;
     FD_ZERO(&f);
+    FD_ZERO(&exceptions);
     FD_SET(native(s), &f);
+    FD_SET(native(s), &exceptions);
     timeval t{3, 0};
     int error = 1;
 #ifdef _WIN32
@@ -131,11 +139,14 @@ Socket connect_tcp(const std::string& ip, uint16_t port) {
 #else
     socklen_t len = sizeof(error);
 #endif
-    if (select(int(s) + 1, nullptr, &f, nullptr, &t) <= 0 ||
+    if (select(int(s) + 1, nullptr, &f, &exceptions, &t) <= 0 ||
         getsockopt(native(s), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &len) ||
         error) {
         close_socket(s);
-        throw std::runtime_error("Host connection failed");
+        throw std::runtime_error(
+            "Can't reach " + ip + ":" + std::to_string(port) +
+            ". Start hosting on that PC, check that both devices are on the same LAN, and allow "
+            "Lantern through the host's private-network firewall.");
     }
     nonblocking(s, false);
     timeout(s);
@@ -286,7 +297,7 @@ std::vector<std::pair<char, std::string>> TlsConnection::pump() {
             if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
                 break;
             failed_ = true;
-            throw std::runtime_error("TLS peer disconnected");
+            break;
         }
     }
     std::vector<std::pair<char, std::string>> result;
@@ -303,26 +314,153 @@ std::vector<std::pair<char, std::string>> TlsConnection::pump() {
         offset += 4 + n;
     }
     incoming_.erase(0, offset);
+    if (failed_ && result.empty())
+        throw std::runtime_error("TLS peer disconnected");
     return result;
 }
 static constexpr uint16_t discovery_port = 47989;
+struct LanInterface {
+    uint32_t ip, broadcast;
+    unsigned priority;
+};
+static std::vector<LanInterface> lan_interfaces() {
+    network_init();
+    std::vector<LanInterface> result;
+    auto add = [&](uint32_t ip, uint32_t mask, unsigned priority) {
+        const auto address = ntohl(ip);
+        if (!address || (address >> 24) == 127 || (address >> 16) == 0xa9fe)
+            return;
+        result.push_back({ip, ip | ~mask, priority});
+    };
+#ifdef _WIN32
+    ULONG size = 16384;
+    std::vector<unsigned char> storage(size);
+    auto adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data());
+    constexpr ULONG flags =
+        GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_MULTICAST;
+    auto rc = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
+        storage.resize(size);
+        adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data());
+        rc = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size);
+    }
+    if (rc == NO_ERROR) {
+        for (auto* a = adapters; a; a = a->Next) {
+            if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_TUNNEL)
+                continue;
+            for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+                if (u->Address.lpSockaddr->sa_family != AF_INET || u->OnLinkPrefixLength > 32)
+                    continue;
+                auto* address = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+                const unsigned prefix = u->OnLinkPrefixLength;
+                const uint32_t mask = prefix ? htonl(0xffffffffu << (32 - prefix)) : 0;
+                add(address->sin_addr.s_addr, mask,
+                    a->Ipv4Metric + (a->FirstGatewayAddress ? 0u : 10000u));
+            }
+        }
+    }
+#else
+    ifaddrs* list = nullptr;
+    if (!getifaddrs(&list)) {
+        for (auto* a = list; a; a = a->ifa_next) {
+            if (!a->ifa_addr || !a->ifa_netmask || a->ifa_addr->sa_family != AF_INET ||
+                !(a->ifa_flags & IFF_UP) || !(a->ifa_flags & IFF_BROADCAST))
+                continue;
+            auto* address = reinterpret_cast<const sockaddr_in*>(a->ifa_addr);
+            auto* mask = reinterpret_cast<const sockaddr_in*>(a->ifa_netmask);
+            add(address->sin_addr.s_addr, mask->sin_addr.s_addr, 0);
+        }
+        freeifaddrs(list);
+    }
+#endif
+    std::stable_sort(result.begin(), result.end(),
+                     [](const auto& a, const auto& b) { return a.priority < b.priority; });
+    return result;
+}
+static std::string address_text(uint32_t ip) {
+    char text[INET_ADDRSTRLEN]{};
+    inet_ntop(AF_INET, &ip, text, sizeof(text));
+    return text;
+}
+static std::string trim(std::string text) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+        return {};
+    return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+}
+ConnectionDetails connection_details(const std::string& address, const std::string& code,
+                                     uint16_t default_port) {
+    auto pairing = trim(code);
+    auto endpoint = trim(address);
+    if (pairing.starts_with("lantern://")) {
+        const auto separator = pairing.find('/', 10);
+        if (separator == std::string::npos)
+            throw std::runtime_error("This invite is incomplete. Copy it again on the host.");
+        endpoint = pairing.substr(10, separator - 10);
+        pairing = pairing.substr(separator + 1);
+    }
+    if (pairing.size() != 129 || pairing[64] != ':' || !unhex(pairing.substr(0, 64)) ||
+        !unhex(pairing.substr(65)))
+        throw std::runtime_error("Paste the connection invite or full pairing code from the host.");
+    uint16_t port = default_port;
+    if (const auto colon = endpoint.find(':'); colon != std::string::npos) {
+        unsigned value = 0;
+        auto end = endpoint.data() + endpoint.size();
+        auto result = std::from_chars(endpoint.data() + colon + 1, end, value);
+        if (result.ec != std::errc{} || result.ptr != end || value < 1024 || value > 65535)
+            throw std::runtime_error("Enter a host port between 1024 and 65535.");
+        port = uint16_t(value);
+        endpoint.resize(colon);
+    }
+    in_addr ip{};
+    if (inet_pton(AF_INET, endpoint.c_str(), &ip) != 1)
+        throw std::runtime_error("Select a host or enter the Windows PC's IPv4 address.");
+    return {endpoint, pairing, port};
+}
+std::string connection_invite(const std::string& code, uint16_t port) {
+    const auto interfaces = lan_interfaces();
+    if (interfaces.empty())
+        throw std::runtime_error("No LAN address available. Connect this PC to Wi-Fi or Ethernet.");
+    return "lantern://" + address_text(interfaces.front().ip) + ":" + std::to_string(port) + "/" +
+           code;
+}
 std::vector<Discovered> discover(int ms, bool loopback_only) {
     network_init();
     Socket s = static_cast<Socket>(socket(AF_INET, SOCK_DGRAM, 0));
+    if (s == invalid_socket)
+        throw std::runtime_error("Cannot open LAN discovery socket. Check local network access.");
     int yes = 1;
     setsockopt(native(s), SOL_SOCKET, SO_BROADCAST, reinterpret_cast<char*>(&yes), sizeof(yes));
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(discovery_port);
-    a.sin_addr.s_addr = INADDR_BROADCAST;
     constexpr char query[] = "LANTERN_DISCOVER_1";
-    if (!loopback_only)
-        sendto(native(s), query, sizeof(query) - 1, 0, reinterpret_cast<sockaddr*>(&a), sizeof(a));
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sendto(native(s), query, sizeof(query) - 1, 0, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+    std::vector<uint32_t> destinations{htonl(INADDR_LOOPBACK)};
+    if (!loopback_only) {
+        destinations.push_back(INADDR_BROADCAST);
+        for (const auto& adapter : lan_interfaces()) {
+            if (adapter.broadcast != adapter.ip &&
+                std::find(destinations.begin(), destinations.end(), adapter.broadcast) ==
+                    destinations.end())
+                destinations.push_back(adapter.broadcast);
+        }
+    }
+    auto send_queries = [&] {
+        for (auto destination : destinations) {
+            a.sin_addr.s_addr = destination;
+            sendto(native(s), query, sizeof(query) - 1, 0, reinterpret_cast<sockaddr*>(&a),
+                   sizeof(a));
+        }
+    };
+    send_queries();
+    uint64_t retry = now_us() + uint64_t(ms) * 500;
     std::vector<Discovered> result;
     uint64_t end = now_us() + uint64_t(ms) * 1000;
     while (now_us() < end) {
+        if (retry && now_us() >= retry) {
+            send_queries();
+            retry = 0;
+        }
         if (!readable(s, 20))
             continue;
         char b[512];
@@ -347,13 +485,15 @@ std::vector<Discovered> discover(int ms, bool loopback_only) {
                 continue;
             char ip[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
-            if (std::none_of(result.begin(), result.end(),
-                             [&](const auto& h) { return h.ip == ip; }))
+            if (result.size() < 64 && std::none_of(result.begin(), result.end(),
+                                                   [&](const auto& h) { return h.ip == ip; }))
                 result.push_back({ip, text.substr(p + 1, 100), uint16_t(port)});
         } catch (...) {
         }
     }
     close_socket(s);
+    if (!loopback_only && result.size() > 1)
+        std::erase_if(result, [](const auto& host) { return host.ip == "127.0.0.1"; });
     return result;
 }
 void discovery_server(std::atomic<bool>& stop, uint16_t port, bool loopback_only) {
@@ -388,24 +528,12 @@ void discovery_server(std::atomic<bool>& stop, uint16_t port, bool loopback_only
     close_socket(s);
 }
 std::string local_addresses() {
-    network_init();
-    char name[256]{};
-    gethostname(name, sizeof(name) - 1);
-    addrinfo hints{}, *info = nullptr;
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
     std::string out;
-    if (!getaddrinfo(name, nullptr, &hints, &info)) {
-        for (auto* p = info; p; p = p->ai_next) {
-            char ip[INET_ADDRSTRLEN];
-            auto* a = reinterpret_cast<sockaddr_in*>(p->ai_addr);
-            inet_ntop(AF_INET, &a->sin_addr, ip, sizeof(ip));
-            if (!out.empty())
-                out += ", ";
-            out += ip;
-        }
-        freeaddrinfo(info);
+    for (const auto& adapter : lan_interfaces()) {
+        if (!out.empty())
+            out += ", ";
+        out += address_text(adapter.ip);
     }
-    return out.empty() ? "127.0.0.1" : out;
+    return out.empty() ? "No active LAN address" : out;
 }
 } // namespace lantern

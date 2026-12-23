@@ -17,7 +17,8 @@ class Engine {
     Events events_;
     std::string csv_path_;
     void publish(std::shared_ptr<Media>);
-    void session(TlsConnection&, bool host, Config, std::string token);
+    void session(TlsConnection&, bool host, Config, std::string token,
+                 bool* ever_connected = nullptr);
     void status(const std::string&);
 
   public:
