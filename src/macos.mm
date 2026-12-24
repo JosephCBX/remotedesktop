@@ -1,5 +1,6 @@
-#include "lantern/app.hpp"
 #include "lantern/macos.hpp"
+#include "lantern/app.hpp"
+#include "lantern/preferences.hpp"
 #import <AppKit/AppKit.h>
 #import <GameController/GameController.h>
 #import <MetalKit/MetalKit.h>
@@ -22,11 +23,12 @@ static void append_av1_sequence_header(GstBuffer* buffer, Bytes& configuration) 
         GstAV1OBU obu{};
         guint32 consumed = 0;
         auto result = gst_av1_parser_identify_one_obu(parser.get(), map.data + offset,
-                                                     guint32(map.size - offset), &obu, &consumed);
+                                                      guint32(map.size - offset), &obu, &consumed);
         if (result != GST_AV1_PARSER_OK || !consumed || consumed > map.size - offset)
             break;
         if (obu.obu_type == GST_AV1_OBU_SEQUENCE_HEADER) {
-            configuration.insert(configuration.end(), map.data + offset, map.data + offset + consumed);
+            configuration.insert(configuration.end(), map.data + offset,
+                                 map.data + offset + consumed);
             break;
         }
         offset += consumed;
@@ -88,7 +90,8 @@ class AppleDecoder {
         auto* value = gst_structure_get_value(s, "codec_data");
         auto* config = value && GST_VALUE_HOLDS_BUFFER(value)
                            ? gst_buffer_ref(gst_value_get_buffer(value))
-                           : av1 ? gst_codec_utils_av1_create_av1c_from_caps(caps) : nullptr;
+                       : av1 ? gst_codec_utils_av1_create_av1c_from_caps(caps)
+                             : nullptr;
         if (!config)
             return;
         GstMapInfo cm{};
@@ -116,9 +119,9 @@ class AppleDecoder {
         gst_structure_get_int(s, "height", &height);
         if (width <= 0 || height <= 0)
             return;
-        auto codec = av1 ? kCMVideoCodecType_AV1
-                         : gst_structure_has_name(s, "video/x-h264") ? kCMVideoCodecType_H264
-                                                                     : kCMVideoCodecType_HEVC;
+        auto codec = av1                                         ? kCMVideoCodecType_AV1
+                     : gst_structure_has_name(s, "video/x-h264") ? kCMVideoCodecType_H264
+                                                                 : kCMVideoCodecType_HEVC;
         if (bytes != configuration_ || width != width_ || height != height_ || codec != codec_) {
             reset();
             NSString* atom = codec == kCMVideoCodecType_H264   ? @"avcC"
@@ -206,10 +209,16 @@ class AppleDecoder {
     id<MTLCommandQueue> _commands;
     id<MTLRenderPipelineState> _pipeline;
     std::atomic<bool> _drawScheduled;
+    std::atomic<double> _frameAspect;
+    std::atomic<bool> _drawOnArrival;
+    dispatch_semaphore_t _inFlight;
 }
 @property(copy) void (^clicked)(void);
 @property(copy) void (^presented)(void);
 - (void)acceptPixelBuffer:(CVPixelBufferRef)pixel;
+- (NSRect)videoRect;
+- (void)beginPresentationWithLowLatency:(BOOL)lowLatency;
+- (void)endPresentation;
 @end
 @implementation LanternView
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -222,6 +231,7 @@ class AppleDecoder {
         self.clearColor = MTLClearColorMake(0, 0, 0, 1);
         self.layer.opaque = YES;
         self.autoResizeDrawable = YES;
+        _inFlight = dispatch_semaphore_create(2);
         _commands = [self.device newCommandQueue];
         CVMetalTextureCacheCreate(nullptr, nullptr, self.device, nullptr, &_cache);
         NSString* source =
@@ -253,36 +263,69 @@ class AppleDecoder {
         self.clicked();
 }
 - (void)acceptPixelBuffer:(CVPixelBufferRef)pixel {
+    _frameAspect = double(CVPixelBufferGetWidth(pixel)) / CVPixelBufferGetHeight(pixel);
     {
         std::lock_guard lock(_frameMutex);
         if (_pending)
             CVPixelBufferRelease(_pending);
         _pending = CVPixelBufferRetain(pixel);
     }
-    if (!_drawScheduled.exchange(true)) {
+    if (_drawOnArrival && !_drawScheduled.exchange(true)) {
         __weak LanternView* weak = self;
         dispatch_async(dispatch_get_main_queue(), ^{
           LanternView* view = weak;
           if (view) {
               view->_drawScheduled = false;
-              [view draw];
+              if (view.paused)
+                  [view draw];
           }
         });
     }
 }
+- (void)beginPresentationWithLowLatency:(BOOL)lowLatency {
+    self.preferredFramesPerSecond =
+        std::max(60L, (self.window.screen ?: NSScreen.mainScreen).maximumFramesPerSecond);
+    self.paused = lowLatency;
+    _drawOnArrival = lowLatency;
+    if (lowLatency)
+        [self draw];
+}
+- (void)endPresentation {
+    _drawOnArrival = false;
+    self.paused = YES;
+    std::lock_guard lock(_frameMutex);
+    if (_pending) {
+        CVPixelBufferRelease(_pending);
+        _pending = nullptr;
+    }
+}
+- (NSRect)videoRect {
+    const auto bounds = self.bounds;
+    const auto aspect = _frameAspect.load();
+    if (aspect <= 0 || bounds.size.height <= 0)
+        return bounds;
+    const auto width = std::min(bounds.size.width, bounds.size.height * aspect);
+    const auto height = std::min(bounds.size.height, bounds.size.width / aspect);
+    return NSMakeRect(NSMidX(bounds) - width / 2, NSMidY(bounds) - height / 2, width, height);
+}
 - (void)drawInMTKView:(MTKView*)view {
+    if (dispatch_semaphore_wait(_inFlight, DISPATCH_TIME_NOW) != 0)
+        return;
     CVPixelBufferRef pixel = nullptr;
     {
         std::lock_guard lock(_frameMutex);
         pixel = _pending;
         _pending = nullptr;
     }
-    if (!pixel)
+    if (!pixel) {
+        dispatch_semaphore_signal(_inFlight);
         return;
+    }
     auto drawable = self.currentDrawable;
     auto pass = self.currentRenderPassDescriptor;
     if (!drawable || !pass || !_pipeline) {
         CVPixelBufferRelease(pixel);
+        dispatch_semaphore_signal(_inFlight);
         return;
     }
     CVMetalTextureRef y = nullptr, uv = nullptr;
@@ -297,6 +340,7 @@ class AppleDecoder {
         if (uv)
             CFRelease(uv);
         CVPixelBufferRelease(pixel);
+        dispatch_semaphore_signal(_inFlight);
         return;
     }
     id<MTLCommandBuffer> command = [_commands commandBuffer];
@@ -316,10 +360,12 @@ class AppleDecoder {
       if (callback)
           callback();
     }];
+    auto inFlight = _inFlight;
     [command addCompletedHandler:^(id<MTLCommandBuffer>) {
       CFRelease(y);
       CFRelease(uv);
       CVPixelBufferRelease(pixel);
+      dispatch_semaphore_signal(inFlight);
     }];
     [command presentDrawable:drawable];
     [command commit];
@@ -344,6 +390,11 @@ class AppleDecoder {
     std::atomic<int> _releaseUsage;
     double _fractionX, _fractionY;
     std::thread _discovery;
+    bool _discovering;
+    bool _desktopPosition;
+    bool _lowLatencyPresentation;
+    std::optional<ConnectionDetails> _pendingConnection;
+    uint16_t _hostingPort;
     std::function<void(const InputDelta&)> _hostInput;
     std::vector<Discovered> _discovered;
     bool _hosting;
@@ -357,6 +408,11 @@ class AppleDecoder {
 @property(nonatomic, strong) NSTextField* ip;
 @property(nonatomic, strong) NSTextField* code;
 @property(nonatomic, strong) NSTextField* bitrate;
+@property(nonatomic, strong) NSPopUpButton* networkBuffer;
+@property(nonatomic, strong) NSPopUpButton* hostFPS;
+@property(nonatomic, strong) NSTextField* hostBitrate;
+@property(nonatomic, strong) NSButton* hostAudio;
+@property(nonatomic, strong) NSButton* adaptive;
 @property(nonatomic, strong) NSSlider* bitrateSlider;
 @property(nonatomic, strong) NSTextField* streamStatistics;
 @property(nonatomic, strong) NSPopUpButton* resolution;
@@ -427,17 +483,23 @@ class AppleDecoder {
     c.audio = self.audio.state == NSControlStateValueOn;
     c.gaming = self.gaming.state == NSControlStateValueOn;
     c.overlay = self.overlay.state == NSControlStateValueOn;
+    constexpr int buffers[]{6, 12, 24};
+    c.jitter_ms = buffers[std::clamp<int>(int(self.networkBuffer.indexOfSelectedItem), 0, 2)];
+    c.automatic = self.adaptive.state == NSControlStateValueOn;
     c.validate();
     return c;
 }
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
+    _hostingPort = 47990;
     NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     _releaseUsage = 65;
     NSMenu* menu = [NSMenu new];
     NSMenuItem* appMenu = [NSMenuItem new];
     [menu addItem:appMenu];
     appMenu.submenu = [NSMenu new];
-    [appMenu.submenu addItemWithTitle:@"Quit Lantern" action:@selector(terminate:) keyEquivalent:@"q"];
+    [appMenu.submenu addItemWithTitle:@"Quit Lantern"
+                               action:@selector(terminate:)
+                        keyEquivalent:@"q"];
     NSApp.mainMenu = menu;
     self.window =
         [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 800, 744)
@@ -451,34 +513,59 @@ class AppleDecoder {
     auto title = [self label:@"LANTERN" x:26 y:696 width:400];
     title.font = [NSFont systemFontOfSize:26 weight:NSFontWeightSemibold];
     [self label:@"Direct LAN game streaming" x:26 y:664 width:500];
-    [self label:@"HOST" x:26 y:627 width:140];
-    [self button:@"Start hosting" action:@selector(startHosting:) x:26 y:592];
-    [self button:@"Stop hosting" action:@selector(stopHosting:) x:190 y:592];
-    [self label:@"Monitor" x:390 y:594 width:75];
-    self.monitors = [self popup:@[] selected:0 x:468 y:592 width:302];
+    [self label:@"HOST ON THIS MAC" x:26 y:462 width:250];
+    [self label:@"FPS limit" x:278 y:466 width:80];
+    self.hostFPS = [self popup:@[ @"30", @"60", @"90", @"120", @"144", @"165", @"180", @"240" ]
+                      selected:3
+                             x:355
+                             y:464
+                         width:90];
+    [self label:@"Mbps limit" x:460 y:466 width:85];
+    self.hostBitrate = [self edit:@"50" x:550 y:464 width:65];
+    self.hostAudio = [NSButton checkboxWithTitle:@"Share audio" target:nil action:nil];
+    self.hostAudio.frame = NSMakeRect(641, 465, 130, 26);
+    self.hostAudio.state = NSControlStateValueOn;
+    [self.window.contentView addSubview:self.hostAudio];
+    [self button:@"Start hosting" action:@selector(startHosting:) x:26 y:425];
+    [self button:@"Stop hosting" action:@selector(stopHosting:) x:190 y:425];
+    [self label:@"Monitor" x:390 y:427 width:75];
+    self.monitors = [self popup:@[] selected:0 x:468 y:425 width:302];
     [self refreshMonitors];
-    [self label:@"Pairing code" x:26 y:559 width:126];
-    self.pairing = [self edit:@"" x:154 y:553 width:476];
+    [self label:@"Pairing code" x:26 y:394 width:126];
+    self.pairing = [self edit:@"" x:154 y:388 width:306];
     self.pairing.editable = NO;
     self.pairing.selectable = YES;
     self.pairing.placeholderString = @"Start hosting to generate a pairing code";
-    [self button:@"Copy" action:@selector(copyPairing:) x:630 y:550];
-    [self label:@"CLIENT" x:26 y:519 width:200];
-    self.hosts = [self popup:@[] selected:0 x:26 y:483 width:430];
+    [self button:@"Copy invite" action:@selector(copyPairing:) x:630 y:385];
+    [self button:@"Reset pairing" action:@selector(resetHostPairing:) x:473 y:385];
+    [self label:@"CONNECT TO A HOST" x:26 y:632 width:320];
+    self.hosts = [self popup:@[] selected:0 x:26 y:594 width:415];
     self.hosts.target = self;
     self.hosts.action = @selector(selectHost:);
-    [self button:@"Discover" action:@selector(discover:) x:480 y:481];
-    [self label:@"Host IPv4 address" x:26 y:453 width:230];
-    self.ip = [self edit:@"" x:26 y:421 width:220];
-    [self label:@"Private pairing code" x:270 y:453 width:400];
-    self.code = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(270, 421, 500, 28)];
+    [self button:@"Refresh hosts" action:@selector(discover:) x:450 y:592];
+    [self button:@"Paste invite" action:@selector(pasteInvite:) x:625 y:592];
+    [self label:@"Host address (manual)" x:26 y:564 width:230];
+    self.ip = [self edit:@"" x:26 y:532 width:220];
+    self.ip.placeholderString = @"192.168.1.10";
+    [self label:@"Invite or pairing code" x:270 y:564 width:400];
+    self.code = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(270, 532, 500, 28)];
+    self.code.placeholderString = @"Paste the invite from the host";
     [self.window.contentView addSubview:self.code];
-    [self button:@"Connect" action:@selector(connect:) x:26 y:378];
-    [self button:@"Disconnect" action:@selector(disconnect:) x:190 y:378];
-    [self label:@"STREAM" x:26 y:343 width:140];
+    [self button:@"Connect" action:@selector(connect:) x:26 y:492];
+    [self button:@"Disconnect" action:@selector(disconnect:) x:190 y:492];
+    [self button:@"Performance preset" action:@selector(performancePreset:) x:367 y:492];
+    [self button:@"Forget saved host" action:@selector(forgetSavedHost:) x:625 y:492];
+    [self label:@"CONNECTION SETTINGS" x:26 y:343 width:270];
     [self label:@"Resolution" x:26 y:312 width:210];
     [self label:@"FPS" x:270 y:312 width:100];
     [self label:@"Codec" x:400 y:312 width:130];
+    [self label:@"Network buffer" x:550 y:312 width:220];
+    self.networkBuffer =
+        [self popup:@[ @"Low delay · 6 ms", @"Balanced · 12 ms", @"Smooth Wi-Fi · 24 ms" ]
+            selected:1
+                   x:550
+                   y:281
+               width:220];
     [self label:@"Bitrate (Mbps)" x:26 y:238 width:140];
     self.resolution =
         [self popup:@[ @"1280x720", @"1920x1080", @"2560x1440", @"3840x2160", @"Native" ]
@@ -492,27 +579,37 @@ class AppleDecoder {
                          y:281
                      width:100];
     NSArray<NSString*>* codecs = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
-                                    ? @[ @"h264", @"h265", @"av1" ] : @[ @"h264", @"h265" ];
+                                     ? @[ @"h264", @"h265", @"av1" ]
+                                     : @[ @"h264", @"h265" ];
     self.codec = [self popup:codecs selected:0 x:400 y:281 width:130];
-    self.bitrateSlider = [NSSlider sliderWithValue:50 minValue:5 maxValue:500
-                                            target:self action:@selector(bitrateSliderChanged:)];
+    self.bitrateSlider = [NSSlider sliderWithValue:20
+                                          minValue:5
+                                          maxValue:500
+                                            target:self
+                                            action:@selector(bitrateSliderChanged:)];
     self.bitrateSlider.frame = NSMakeRect(172, 234, 364, 28);
     [self.window.contentView addSubview:self.bitrateSlider];
-    self.bitrate = [self edit:@"50" x:560 y:234 width:100];
+    self.bitrate = [self edit:@"20" x:560 y:234 width:100];
+    self.adaptive = [NSButton checkboxWithTitle:@"Adaptive" target:nil action:nil];
+    self.adaptive.frame = NSMakeRect(672, 234, 118, 28);
+    self.adaptive.state = NSControlStateValueOn;
+    [self.window.contentView addSubview:self.adaptive];
     self.bitrate.target = self;
     self.bitrate.action = @selector(bitrateFieldChanged:);
     self.audio = [NSButton checkboxWithTitle:@"System audio" target:nil action:nil];
     self.audio.frame = NSMakeRect(26, 194, 150, 28);
     self.audio.state = NSControlStateValueOn;
     [self.window.contentView addSubview:self.audio];
-    self.gaming = [NSButton checkboxWithTitle:@"Gaming input"
+    self.gaming = [NSButton checkboxWithTitle:@"Gaming input (hide pointer)"
                                        target:self
                                        action:@selector(modeChanged:)];
-    self.gaming.frame = NSMakeRect(190, 194, 150, 28);
-    self.gaming.state = NSControlStateValueOn;
+    self.gaming.frame = NSMakeRect(170, 194, 218, 28);
+    self.gaming.state = NSControlStateValueOff;
     [self.window.contentView addSubview:self.gaming];
-    self.overlay = [NSButton checkboxWithTitle:@"Statistics" target:self action:@selector(overlayChanged:)];
-    self.overlay.frame = NSMakeRect(354, 194, 130, 28);
+    self.overlay = [NSButton checkboxWithTitle:@"Statistics"
+                                        target:self
+                                        action:@selector(overlayChanged:)];
+    self.overlay.frame = NSMakeRect(393, 194, 106, 28);
     self.overlay.state = NSControlStateValueOn;
     [self.window.contentView addSubview:self.overlay];
     [self label:@"Release mouse" x:500 y:194 width:140];
@@ -603,14 +700,39 @@ class AppleDecoder {
           weak.streamStatistics.stringValue = text ?: @"";
         });
     };
+    events.listening = [weak](uint16_t port) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          LanternDelegate* app = weak;
+          if (app)
+              app->_hostingPort = port;
+        });
+    };
     events.connected = [weak](bool b) {
         LanternDelegate* app = weak;
         if (app) {
             app->_connected = b;
-            if (!b)
-                dispatch_async(dispatch_get_main_queue(), ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+              if (b && app->_connected && !app->_hosting) {
+                  try {
+                      if (app->_pendingConnection) {
+                          remember_connection(*app->_pendingConnection);
+                          app.ip.stringValue = [NSString
+                              stringWithUTF8String:app->_pendingConnection->endpoint().c_str()];
+                          app.code.stringValue = @"";
+                      }
+                  } catch (const std::exception& e) {
+                      [app showStatus:e.what()];
+                  }
+                  [app.stream makeKeyAndOrderFront:nil];
+                  [app.video beginPresentationWithLowLatency:app->_lowLatencyPresentation];
+                  if (app.gaming.state == NSControlStateValueOff)
+                      [app capture];
+              } else if (!b && !app->_connected) {
                   [app releaseInput];
-                });
+                  [app.video endPresentation];
+                  [app.stream orderOut:nil];
+              }
+            });
         }
     };
     _engine = std::make_unique<Engine>(hooks, events);
@@ -632,12 +754,14 @@ class AppleDecoder {
                                         repeats:YES
                                           block:^(NSTimer*) {
                                             LanternDelegate* app = weak;
-                                            if (app && app->_connected) {
+                                            if (app && app->_connected && app->_captured) {
                                                 std::lock_guard lock(app->_inputMutex);
                                                 app->_input.sequence++;
                                                 app->_engine->input(app->_input, true);
-                                                app->_input.sequence++;
-                                                app->_engine->input(app->_input, false);
+                                                if (app->_input.gaming || app->_desktopPosition) {
+                                                    app->_input.sequence++;
+                                                    app->_engine->input(app->_input, false);
+                                                }
                                             }
                                           }];
     [NSEvent
@@ -652,13 +776,19 @@ class AppleDecoder {
                                                NSPoint point =
                                                    [app.video convertPoint:event.locationInWindow
                                                                   fromView:nil];
-                                               NSRect bounds = app.video.bounds;
-                                               app->_input.absolute_x = uint16_t(
-                                                   std::clamp(point.x / bounds.size.width, 0., 1.) *
-                                                   65535);
+                                               NSRect bounds = [app.video videoRect];
+                                               if (NSIsEmptyRect(bounds))
+                                                   return event;
+                                               app->_desktopPosition = true;
+                                               app->_input.absolute_x =
+                                                   uint16_t(std::clamp((point.x - NSMinX(bounds)) /
+                                                                           bounds.size.width,
+                                                                       0., 1.) *
+                                                            65535);
                                                app->_input.absolute_y = uint16_t(
-                                                   std::clamp(1. - point.y / bounds.size.height, 0.,
-                                                              1.) *
+                                                   std::clamp(1. - (point.y - NSMinY(bounds)) /
+                                                                       bounds.size.height,
+                                                              0., 1.) *
                                                    65535);
                                                ++app->_input.sequence;
                                                app->_engine->input(app->_input, false);
@@ -667,6 +797,16 @@ class AppleDecoder {
                                        return event;
                                      }];
     [self.window makeKeyAndOrderFront:nil];
+    try {
+        if (auto saved = read_secret("last-host")) {
+            auto details = connection_details("", *saved);
+            self.ip.stringValue = [NSString stringWithUTF8String:details.endpoint().c_str()];
+            [self showStatus:"Saved host ready. Select Connect without entering a code."];
+        }
+    } catch (const std::exception& e) {
+        [self showStatus:e.what()];
+    }
+    [self discover:nil];
     [NSApp activateIgnoringOtherApps:YES];
 }
 - (void)capture {
@@ -691,6 +831,7 @@ class AppleDecoder {
         _cursorHidden = false;
     }
     std::lock_guard lock(_inputMutex);
+    _desktopPosition = false;
     _input.keys.fill(0);
     _input.buttons = 0;
     ++_input.sequence;
@@ -799,8 +940,10 @@ class AppleDecoder {
                     name = screen.localizedName;
                     break;
                 }
-            [self.monitors addItemWithTitle:[NSString stringWithFormat:@"%ld · %@",
-                long(self.monitors.numberOfItems + 1), name ?: @"Display"]];
+            [self.monitors
+                addItemWithTitle:[NSString stringWithFormat:@"%ld · %@",
+                                                            long(self.monitors.numberOfItems + 1),
+                                                            name ?: @"Display"]];
             self.monitors.lastItem.representedObject = @(display);
             if ([selected isEqualToNumber:@(display)])
                 [self.monitors selectItem:self.monitors.lastItem];
@@ -814,13 +957,20 @@ class AppleDecoder {
 }
 - (void)startHosting:(id)sender {
     try {
-        auto c = [self config];
+        Config c;
         c.monitor = int(self.monitors.indexOfSelectedItem);
+        c.fps = self.hostFPS.titleOfSelectedItem.intValue;
+        const auto bitrate = self.hostBitrate.integerValue;
+        if (bitrate < 5 || bitrate > 500)
+            throw std::runtime_error("Host bitrate limit must be 5–500 Mbps.");
+        c.bitrate = int(bitrate) * 1000;
+        c.audio = self.hostAudio.state == NSControlStateValueOn;
+        c.validate();
         auto inject = mac_host_input(c, true);
         [self disconnect:nil];
         _hostInput = std::move(inject);
         _hosting = true;
-        _engine->host(c);
+        _engine->host(c, 47990, false, true);
     } catch (const std::exception& e) {
         [self showStatus:e.what()];
     }
@@ -829,14 +979,70 @@ class AppleDecoder {
     if (_hosting)
         [self disconnect:nil];
 }
+- (void)resetHostPairing:(id)sender {
+    NSAlert* alert = [NSAlert new];
+    alert.messageText = @"Reset host pairing?";
+    alert.informativeText = @"Devices paired with this host will need a new invite.";
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Reset pairing"];
+    if ([alert runModal] != NSAlertSecondButtonReturn)
+        return;
+    try {
+        [self stopHosting:nil];
+        forget_secret("host-identity");
+        [self showStatus:"Pairing reset. Start hosting and copy a new invite."];
+    } catch (const std::exception& e) {
+        [self showStatus:e.what()];
+    }
+}
+- (void)forgetSavedHost:(id)sender {
+    try {
+        forget_secret("last-host");
+        _pendingConnection.reset();
+        self.ip.stringValue = @"";
+        self.code.stringValue = @"";
+        [self showStatus:"Saved host forgotten."];
+    } catch (const std::exception& e) {
+        [self showStatus:e.what()];
+    }
+}
 - (void)copyPairing:(id)sender {
-    if (self.pairing.stringValue.length) {
+    try {
+        if (!self.pairing.stringValue.length)
+            throw std::runtime_error("Start hosting to create a private connection invite.");
+        auto invite = connection_invite(self.pairing.stringValue.UTF8String, _hostingPort);
         [NSPasteboard.generalPasteboard clearContents];
-        [NSPasteboard.generalPasteboard setString:self.pairing.stringValue forType:NSPasteboardTypeString];
+        [NSPasteboard.generalPasteboard setString:[NSString stringWithUTF8String:invite.c_str()]
+                                          forType:NSPasteboardTypeString];
+        [self showStatus:"Invite copied. Paste it into Lantern on the other device."];
+    } catch (const std::exception& e) {
+        [self showStatus:e.what()];
+    }
+}
+- (void)pasteInvite:(id)sender {
+    try {
+        NSString* value = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        auto details =
+            connection_details(self.ip.stringValue.UTF8String, (value ?: @"").UTF8String);
+        self.ip.stringValue =
+            [NSString stringWithFormat:@"%s:%u", details.ip.c_str(), unsigned(details.port)];
+        self.code.stringValue = [NSString stringWithUTF8String:details.pairing.c_str()];
+        [self showStatus:"Invite loaded. Select Connect to start streaming."];
+    } catch (const std::exception& e) {
+        [self showStatus:e.what()];
     }
 }
 - (void)bitrateSliderChanged:(id)sender {
     self.bitrate.integerValue = self.bitrateSlider.integerValue;
+}
+- (void)performancePreset:(id)sender {
+    [self.resolution selectItemWithTitle:@"1920x1080"];
+    [self.fps selectItemWithTitle:@"60"];
+    [self.codec selectItemWithTitle:@"h264"];
+    [self.networkBuffer selectItemAtIndex:0];
+    self.bitrate.integerValue = self.bitrateSlider.integerValue = 12;
+    self.adaptive.state = NSControlStateValueOn;
+    [self showStatus:"Performance preset applied. Select Connect to use it."];
 }
 - (void)bitrateFieldChanged:(id)sender {
     self.bitrateSlider.integerValue = self.bitrate.integerValue;
@@ -847,22 +1053,17 @@ class AppleDecoder {
 - (void)connect:(id)sender {
     try {
         auto c = [self config];
-        std::string ip = self.ip.stringValue.UTF8String;
-        std::string code = self.code.stringValue.UTF8String;
-        if (ip.empty() || code.size() != 129)
-            throw std::runtime_error("Enter the host IPv4 address and its pairing code");
-        uint16_t port = 47990;
-        auto index = self.hosts.indexOfSelectedItem;
-        if (index >= 0 && size_t(index) < _discovered.size() && _discovered[index].ip == ip)
-            port = _discovered[index].port;
+        auto details =
+            saved_connection(self.ip.stringValue.UTF8String, self.code.stringValue.UTF8String);
         [self disconnect:nil];
+        _pendingConnection = details;
+        _lowLatencyPresentation = c.jitter_ms <= 6;
         {
             std::lock_guard lock(_inputMutex);
             _input = InputState{};
             _input.gaming = c.gaming;
         }
-        [self.stream makeKeyAndOrderFront:nil];
-        _engine->connect(ip, code, c, port);
+        _engine->connect(details.ip, details.pairing, c, details.port);
     } catch (const std::exception& e) {
         [self showStatus:e.what()];
     }
@@ -870,6 +1071,8 @@ class AppleDecoder {
 - (void)disconnect:(id)sender {
     [self releaseInput];
     _engine->stop();
+    _pendingConnection.reset();
+    [self.video endPresentation];
     _hosting = false;
     _hostInput = {};
     self.pairing.stringValue = @"";
@@ -879,42 +1082,62 @@ class AppleDecoder {
 }
 - (void)modeChanged:(id)sender {
     [self releaseInput];
+    if (_connected && !_hosting)
+        [self showStatus:"Reconnect to apply the input mode."];
 }
 - (void)releaseChanged:(id)sender {
     _releaseUsage = 65 + int(self.releaseKey.indexOfSelectedItem);
 }
 - (void)discover:(id)sender {
+    if (_discovering)
+        return;
     if (_discovery.joinable())
         _discovery.join();
+    _discovering = true;
+    [self.hosts removeAllItems];
+    [self.hosts addItemWithTitle:@"Looking for Lantern hosts…"];
     __weak LanternDelegate* weak = self;
     _discovery = std::thread([weak] {
         @autoreleasepool {
             try {
-                auto list = lantern::discover();
+                auto list = lantern::discover(1000);
                 dispatch_async(dispatch_get_main_queue(), ^{
                   LanternDelegate* app = weak;
                   if (!app)
                       return;
+                  app->_discovering = false;
                   app->_discovered = list;
                   [app.hosts removeAllItems];
                   for (const auto& host : list)
-                      [app.hosts addItemWithTitle:[NSString stringWithFormat:@"%s:%u  %s",
-                          host.ip.c_str(), unsigned(host.port), host.name.c_str()]];
-                  if (!list.empty())
+                      [app.hosts
+                          addItemWithTitle:[NSString stringWithFormat:@"%s:%u  %s", host.ip.c_str(),
+                                                                      unsigned(host.port),
+                                                                      host.name.c_str()]];
+                  if (!list.empty() && !app.ip.stringValue.length)
                       [app selectHost:nil];
-                  else
-                      [app showStatus:"No Lantern hosts found on the LAN"];
+                  else if (list.empty())
+                      [app.hosts addItemWithTitle:@"No hosts found · Paste an invite to connect"];
                 });
             } catch (const std::exception& e) {
-                [weak showStatus:e.what()];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                  LanternDelegate* app = weak;
+                  if (app) {
+                      app->_discovering = false;
+                      [app.hosts removeAllItems];
+                      [app.hosts addItemWithTitle:@"Discovery unavailable · Paste an invite"];
+                  }
+                });
             }
         }
     });
 }
 - (void)selectHost:(id)sender {
     auto index = self.hosts.indexOfSelectedItem;
-    if (index >= 0 && size_t(index) < _discovered.size())
-        self.ip.stringValue = [NSString stringWithUTF8String:_discovered[index].ip.c_str()];
+    if (!_discovering && index >= 0 && size_t(index) < _discovered.size()) {
+        const auto& host = _discovered[index];
+        self.ip.stringValue =
+            [NSString stringWithFormat:@"%s:%u", host.ip.c_str(), unsigned(host.port)];
+    }
 }
 - (void)windowDidResignKey:(NSNotification*)notification {
     if (notification.object == self.stream)

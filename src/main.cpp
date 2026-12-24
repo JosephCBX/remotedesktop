@@ -57,6 +57,8 @@ int main(int argc, char** argv) {
                 return 0;
             } else if (a == "--self-test")
                 return self_test();
+            else if (a == "--self-test-pairing-storage")
+                return pairing_storage_test();
             else if (a == "--discover") {
                 for (const auto& h : discover())
                     std::cout << h.ip << ':' << h.port << " " << h.name << '\n';

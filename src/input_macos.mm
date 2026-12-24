@@ -126,7 +126,7 @@ struct Injector {
                 point.x = std::clamp(point.x + delta.x, CGRectGetMinX(rect), CGRectGetMaxX(rect) - 1);
                 point.y = std::clamp(point.y + delta.y, CGRectGetMinY(rect), CGRectGetMaxY(rect) - 1);
             }
-        } else {
+        } else if (delta.move_absolute) {
             auto rect = CGDisplayBounds(display);
             if (!CGRectIsEmpty(rect)) {
                 auto target = CGPointMake(rect.origin.x + (rect.size.width - 1) * delta.absolute_x / 65535.,

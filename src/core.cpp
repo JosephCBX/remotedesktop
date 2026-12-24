@@ -130,6 +130,9 @@ std::optional<InputDelta> InputReceiver::accept(const InputState& s, uint64_t ti
     d.gaming = s.gaming;
     d.absolute_x = s.absolute_x;
     d.absolute_y = s.absolute_y;
+    d.move_absolute =
+        !s.gaming && (!received_at_ || previous_.gaming || s.absolute_x != previous_.absolute_x ||
+                      s.absolute_y != previous_.absolute_y);
     for (size_t i = 0; i < 32; ++i) {
         d.pressed[i] = s.keys[i] & ~previous_.keys[i];
         d.released[i] = previous_.keys[i] & ~s.keys[i];

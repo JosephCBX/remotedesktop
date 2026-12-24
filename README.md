@@ -16,18 +16,54 @@ From this checkout:
 .\tools\run-windows.ps1
 ```
 
-1. On the host, choose a monitor and click **Start hosting**.
-2. Copy the generated pairing code privately to the client. It contains a host
-   certificate fingerprint and a random authorization token. Anyone with it can
-   control that hosting session. Restart hosting to revoke it.
-3. On the client, use **Discover** or enter the host's IPv4 address, paste the
-   code, choose stream settings, and click **Connect**. One client is supported.
+1. On the gaming PC, open the **Host** tab, choose a monitor, and click **Start hosting**.
+2. Click **Copy invite** once and send it privately to the client. After the
+   first connection Lantern remembers that host. On later visits, click
+   **Connect** with the pairing field empty. **Reset pairing** on the host
+   revokes existing invites and saved connections. **Forget saved host** clears
+   the client’s saved host.
+3. On the client, leave the default **Connect** tab open. Click **Paste invite**, then **Connect**. This works without
+   discovery. You can also use **Refresh hosts** or enter the host's IPv4 address
+   and the raw pairing code. One client is supported.
 4. Click the stream to capture gaming input. **F8** releases it; select F9 or
    F10 to change this. **Ctrl+Alt+Shift+Q** also releases it. **F11** toggles
    fullscreen. Focus loss and disconnect release all injected keys/buttons.
 
+The Windows **Host at Windows sign-in** checkbox starts Lantern and hosts with
+the saved monitor, audio, FPS limit and bitrate limit when you sign in. Keep the
+extracted application at the same path. The PC must be awake, signed in and on
+the same LAN as the client. Windows Credential Manager and macOS Keychain store
+pairing information. Saved hosts can be rediscovered by certificate fingerprint
+if their device address or port changes and LAN discovery is available.
+
+Connection settings are independent of host settings. On Windows, **Ultra low
+delay** selects 720p60, H.264, 8 Mbps maximum and a 2 ms network buffer. Try it on
+a stable wired connection. If it stutters, try **Low delay · 6 ms** at the same
+resolution and bitrate. **Performance** selects 1080p60, H.264, 12 Mbps maximum
+and a 6 ms network buffer. **Balanced** uses 12 ms of buffering and **Smooth Wi-Fi** uses
+24 ms. Start with Ethernet if possible. If the connection still stutters, try
+720p60 at 8 Mbps to reduce traffic and GPU work. With **Adaptive** enabled,
+Lantern uses measured video packet loss and input-channel round trips to trim
+the bitrate on an uneven link. The bitrate entry is the maximum. Reconnect
+after changing stream or input settings.
+
+The statistics view reports input-channel round-trip time separately from
+decode time and frame interval. A round trip measures a message going to the
+host and back. The display, game and input processing also contribute to the
+time between an actual mouse movement and an onscreen response.
+The cursor is visible in desktop mode. **Gaming input (hide pointer)** enables
+relative mouse movement for games that use it.
+
 Allow the application through the OS firewall on your private LAN if needed.
-Default signaling is TCP 47990; discovery is UDP 47989. WebRTC uses dynamically
+If discovery shows no hosts, try the invite first. If Lantern reports it cannot
+reach the host, check that hosting is running, that the address shown on the host
+is on the same LAN as the client, and that neither device is on isolated guest
+Wi-Fi. On macOS, allow Lantern under **Privacy & Security → Local Network** if
+macOS asks for local network access or Lantern appears there with access disabled.
+Default signaling is TCP 47990, with TCP 48190 as a fallback when the default
+port is occupied. An invite and discovery both carry the actual port. For manual
+entry, copy the address including its port from the host's status. Discovery
+uses UDP 47989. WebRTC uses dynamically
 selected direct UDP ports. There is no UPnP, STUN, TURN, or port forwarding.
 Discovery is untrusted; the pairing code authenticates the connection.
 
@@ -74,9 +110,9 @@ uses an ad hoc signature and may require first-launch approval in System Setting
    **Screen & System Audio Recording** and **Accessibility** permissions for
    screen capture and remote control. Reopen Lantern after granting access if
    prompted.
-2. Copy the pairing code privately to the client. On either platform, use
-   **Discover** or type the host's IPv4 address, enter the code, and click
-   **Connect**.
+2. To connect from the Mac, click **Paste invite** and then **Connect**. For an
+   older host that only shows a pairing code, enter its IPv4 address and paste
+   the pairing code. **Refresh hosts** is optional.
 3. Click the stream to capture input. **F8** releases it by default, and
    **F11** toggles fullscreen. **Ctrl+Alt+Shift+Q** also releases input.
 

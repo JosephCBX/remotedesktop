@@ -39,6 +39,7 @@ struct InputDelta {
     std::array<uint8_t, 32> pressed{}, released{};
     uint8_t buttons_down = 0, buttons_up = 0;
     bool gaming = true;
+    bool move_absolute = false;
     uint16_t absolute_x = 0, absolute_y = 0;
 };
 class InputReceiver {

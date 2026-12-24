@@ -7,6 +7,7 @@ class FreshCapture {};
 } // namespace lantern
 #endif
 #include <algorithm>
+#include <cmath>
 #include <gst/app/gstappsink.h>
 #include <gst/video/videooverlay.h>
 #include <iomanip>
@@ -32,7 +33,8 @@ static std::string queue(const std::string& name) {
 static std::string select_encoder(const Config& c) {
 #ifdef __APPLE__
     if (c.encoder != "auto" || c.codec == "av1")
-        throw std::runtime_error("Mac hosting supports H.264 and H.265 with the automatic hardware encoder");
+        throw std::runtime_error(
+            "Mac hosting supports H.264 and H.265 with the automatic hardware encoder");
     auto name = "vtenc_" + c.codec + "_hw";
     if (exists(name))
         return name;
@@ -77,9 +79,10 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
 #ifdef __APPLE__
             if (c.test) {
                 text += " videotestsrc is-live=true pattern=ball ! video/x-raw,format=NV12"
-                        ",framerate=" + std::to_string(c.fps) + "/1,width=" +
-                        std::to_string(c.width ? c.width : 1920) + ",height=" +
-                        std::to_string(c.height ? c.height : 1080);
+                        ",framerate=" +
+                        std::to_string(c.fps) +
+                        "/1,width=" + std::to_string(c.width ? c.width : 1920) +
+                        ",height=" + std::to_string(c.height ? c.height : 1080);
             } else {
                 text += " appsrc name=fresh_capture is-live=true format=time block=false "
                         "max-buffers=1 max-bytes=0 leaky-type=downstream";
@@ -91,7 +94,7 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
                 : c.gaming ? "appsrc name=fresh_capture is-live=true format=time block=false "
                              "max-buffers=1 leaky-type=downstream"
                            : "d3d11screencapturesrc name=capture monitor-index=" +
-                                 std::to_string(c.monitor) + " show-cursor=true";
+                                 std::to_string(c.monitor) + " show-cursor=false";
             text += " " + source +
                     " ! video/x-raw(memory:D3D11Memory),framerate=" + std::to_string(c.fps) + "/1";
             if (c.test && c.width)
@@ -117,12 +120,13 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
             if (c.audio) {
                 text += c.test ? " audiotestsrc is-live=true volume=0.03" :
 #ifdef __APPLE__
-                    " appsrc name=system_audio is-live=true format=time block=false "
-                    "max-buffers=4 max-bytes=0 leaky-type=downstream";
+                               " appsrc name=system_audio is-live=true format=time block=false "
+                               "max-buffers=4 max-bytes=0 leaky-type=downstream";
 #else
-                    " wasapi2src loopback=true low-latency=true";
+                               " wasapi2src loopback=true low-latency=true";
 #endif
-                text += " ! valve name=audio_gate drop=true drop-mode=forward-sticky-events ! "
+                text +=
+                    " ! valve name=audio_gate drop=true drop-mode=forward-sticky-events ! "
                     "audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! opusenc "
                     "audio-type=restricted-lowdelay frame-size=2.5 bitrate=128000 ! rtpopuspay "
                     "pt=97 ! application/x-rtp,media=audio,encoding-name=OPUS,payload=97 ! peer.";
@@ -147,6 +151,10 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
             if (g_object_class_find_property(G_OBJECT_GET_CLASS(ice), "ice-tcp"))
                 g_object_set(ice, "ice-tcp", FALSE, nullptr);
             g_object_unref(ice);
+        }
+        if (auto* rtp = gst_bin_get_by_name(GST_BIN(peer_), "rtpbin")) {
+            g_object_set(rtp, "do-lost", TRUE, "drop-on-latency", TRUE, nullptr);
+            gst_object_unref(rtp);
         }
         g_signal_connect(peer_, "on-ice-candidate",
                          G_CALLBACK(+[](GstElement*, guint line, gchar* candidate, gpointer u) {
@@ -184,7 +192,7 @@ Media::Media(Config c, bool host, Hooks hooks, std::function<void(char, const st
 #endif
             encoder_ = gst_bin_get_by_name(GST_BIN(pipeline_), "encoder");
             setting(encoder_, "bitrate", std::to_string(active_bitrate_));
-            setting(encoder_, "gop-size", std::to_string(c.fps));
+            setting(encoder_, "gop-size", std::to_string(std::max(1, c.fps / 2)));
             setting(encoder_, "bframes", "0");
             setting(encoder_, "b-frames", "0");
             setting(encoder_, "rc-lookahead", "0");
@@ -370,10 +378,26 @@ void Media::attach_channel(GstWebRTCDataChannel* ch) {
                      this);
 }
 void Media::receive_input(GstWebRTCDataChannel* ch, GBytes* bytes) {
-    if (!host_)
-        return;
     gsize n = 0;
     auto* data = static_cast<const uint8_t*>(g_bytes_get_data(bytes, &n));
+    if (n == 9 && data[0] == 'P' && ch == motion_) {
+        uint64_t stamp = 0;
+        for (unsigned i = 1; i < n; ++i)
+            stamp = (stamp << 8) | data[i];
+        if (host_) {
+            auto previous = input_probe_.load();
+            auto t = now_us();
+            if (t - previous > 100000 && input_probe_.compare_exchange_strong(previous, t))
+                gst_webrtc_data_channel_send_data_full(ch, bytes, nullptr);
+        } else if (stamp && input_probe_.compare_exchange_strong(stamp, 0)) {
+            const auto ms = double(now_us() - stamp) / 1000.;
+            latest_input_rtt_ = ms;
+            input_round_trip.add(ms);
+        }
+        return;
+    }
+    if (!host_)
+        return;
     auto s = InputState::decode({data, n});
     if (!s)
         return;
@@ -389,11 +413,32 @@ void Media::receive_input(GstWebRTCDataChannel* ch, GBytes* bytes) {
         d->buttons_down = d->buttons_up = 0;
     } else {
         d->x = d->y = d->wheel = d->horizontal_wheel = 0;
+        d->move_absolute = false;
     }
     if (hooks_.inject)
         hooks_.inject(*d);
     ++input_packets;
     input_latency.add(double(now_us() - start) / 1000.);
+}
+void Media::probe_input() {
+    if (host_)
+        return;
+    std::lock_guard lock(channel_mutex_);
+    if (!motion_)
+        return;
+    GstWebRTCDataChannelState state;
+    guint64 buffered = 0;
+    g_object_get(motion_, "ready-state", &state, "buffered-amount", &buffered, nullptr);
+    if (state != GST_WEBRTC_DATA_CHANNEL_STATE_OPEN || buffered > 4096)
+        return;
+    const auto stamp = now_us();
+    std::array<uint8_t, 9> packet{'P'};
+    for (unsigned i = 1; i < packet.size(); ++i)
+        packet[i] = uint8_t(stamp >> (8 * (8 - i)));
+    input_probe_ = stamp;
+    auto* bytes = g_bytes_new(packet.data(), packet.size());
+    gst_webrtc_data_channel_send_data_full(motion_, bytes, nullptr);
+    g_bytes_unref(bytes);
 }
 void Media::send_input(const InputState& state, bool reliable) {
     if (host_)
@@ -544,10 +589,12 @@ void Media::incoming_pad(GstPad* pad) {
             branch += "vtdec_hw name=decoder ! " + queue("render_queue") +
                       " ! fakesink name=video_sink sync=false";
         else
-            branch += std::string(config_.codec == "av1" ? "video/x-av1,alignment=tu,stream-format=obu-stream"
-                                : config_.codec == "h264" ? "video/x-h264,alignment=au,stream-format=avc"
-                                                          : "video/x-h265,alignment=au,stream-format=hvc1") +
-                      " ! appsink name=video_sink sync=false max-buffers=1 drop=true emit-signals=true";
+            branch +=
+                std::string(
+                    config_.codec == "av1"    ? "video/x-av1,alignment=tu,stream-format=obu-stream"
+                    : config_.codec == "h264" ? "video/x-h264,alignment=au,stream-format=avc"
+                                              : "video/x-h265,alignment=au,stream-format=hvc1") +
+                " ! appsink name=video_sink sync=false max-buffers=1 drop=true emit-signals=true";
 #else
         branch += "decodebin name=decoder ! fakesink name=video_sink sync=false";
 #endif
@@ -673,7 +720,9 @@ void Media::tick() {
             fresh_capture_->start();
 #endif
     }
-    if (video_sink_) {
+    const auto stats_time = now_us();
+    if (video_sink_ && stats_time >= next_render_read_) {
+        next_render_read_ = stats_time + 1000000;
         GstStructure* stats = nullptr;
         g_object_get(video_sink_, "stats", &stats, nullptr);
         if (stats) {
@@ -734,6 +783,22 @@ std::string Media::statistics() {
         s << *loss_percent_ << "%";
     else
         s << "n/a";
+    if (!host_) {
+        const auto rtt = input_round_trip.summary();
+        const auto cadence = submitted.intervals.summary();
+        s << "\nInput channel RTT p95 ";
+        if (rtt.count)
+            s << rtt.p95 << " ms";
+        else
+            s << "n/a";
+        s << " | Frame interval p95 ";
+        if (cadence.count)
+            s << cadence.p95 << " ms";
+        else
+            s << "n/a";
+    } else if (config_.automatic) {
+        s << " | Adaptive target " << active_bitrate_ / 1000. << " Mbps";
+    }
     s << "\nTrue input-to-display and capture duration: unmeasured";
     return s.str();
 }
@@ -758,6 +823,16 @@ std::string Media::csv_row() {
     s << ',';
     if (p.count)
         s << p.p95;
+    const auto input = input_round_trip.summary();
+    s << ',';
+    if (input.count)
+        s << input.p95;
+    s << ',';
+    if (interval_loss_)
+        s << *interval_loss_;
+    s << ',';
+    if (host_)
+        s << active_bitrate_;
     return s.str();
 }
 std::string Media::webrtc_statistics() {
@@ -794,13 +869,25 @@ std::string Media::webrtc_statistics() {
                     if (r && *r >= 0)
                         rtt_ms_ = *r * 1000.;
                 }
-                if (type == GST_WEBRTC_STATS_INBOUND_RTP) {
+                const auto* kind = gst_structure_get_string(item, "kind");
+                if (type == GST_WEBRTC_STATS_INBOUND_RTP && kind &&
+                    std::string_view(kind) == "video") {
                     if (auto j = number(item, "jitter"); j && *j >= 0)
                         jitter_ms_ = *j * 1000.;
                     auto lost = number(item, "packets-lost"),
                          received = number(item, "packets-received");
-                    if (lost && received && *lost >= 0 && *received + *lost > 0)
+                    if (lost && received && *lost >= 0 && *received + *lost > 0) {
                         loss_percent_ = *lost * 100. / (*lost + *received);
+                        if (inbound_packets_ && inbound_lost_ && *received >= *inbound_packets_ &&
+                            *lost >= *inbound_lost_) {
+                            auto delta_lost = *lost - *inbound_lost_;
+                            auto delta_total = *received - *inbound_packets_ + delta_lost;
+                            if (delta_total > 0)
+                                interval_loss_ = delta_lost * 100. / delta_total;
+                        }
+                        inbound_packets_ = *received;
+                        inbound_lost_ = *lost;
+                    }
                 }
                 for (int i = 0; i < gst_structure_n_fields(item); ++i) {
                     const auto* v =
@@ -809,21 +896,8 @@ std::string Media::webrtc_statistics() {
                         visit(gst_value_get_structure(v));
                 }
             };
+            interval_loss_.reset();
             visit(s);
-            if (config_.automatic && encoder_ && rtt_ms_) {
-                int target = active_bitrate_;
-                if (*rtt_ms_ > 12 || (loss_percent_ && *loss_percent_ > 1)) {
-                    target = std::max(5000, active_bitrate_ * 4 / 5);
-                    healthy_intervals_ = 0;
-                } else if (++healthy_intervals_ >= 3) {
-                    target = std::min(config_.bitrate, active_bitrate_ + 5000);
-                    healthy_intervals_ = 0;
-                }
-                if (target != active_bitrate_) {
-                    active_bitrate_ = target;
-                    setting(encoder_, "bitrate", std::to_string(target));
-                }
-            }
             auto* text = gst_structure_to_string(s);
             out = text;
             g_free(text);
@@ -832,16 +906,74 @@ std::string Media::webrtc_statistics() {
     gst_promise_unref(p);
     return out;
 }
+std::string Media::network_feedback() const {
+    if (host_ || !config_.automatic || !interval_loss_)
+        return {};
+    std::ostringstream s;
+    s << *interval_loss_ << ' ' << jitter_ms_.value_or(0) << ' ' << latest_input_rtt_.load();
+    return s.str();
+}
+void Media::apply_network_feedback(const std::string& report) {
+    if (!host_ || !config_.automatic || !encoder_ || report.size() > 100)
+        return;
+    double loss, jitter, input_rtt;
+    std::istringstream values(report);
+    if (!(values >> loss >> jitter >> input_rtt) || !std::isfinite(loss) ||
+        !std::isfinite(jitter) || !std::isfinite(input_rtt) || loss < 0 || loss > 100 ||
+        jitter < 0 || jitter > 1000 || input_rtt < -1 || input_rtt > 1000)
+        return;
+    if (input_rtt >= 0 && (!baseline_input_rtt_ || input_rtt < *baseline_input_rtt_))
+        baseline_input_rtt_ = input_rtt;
+    const bool queue_growth =
+        baseline_input_rtt_ && input_rtt > *baseline_input_rtt_ + 10 && jitter > 2;
+    int target = active_bitrate_;
+    if (loss > 0.5 || queue_growth) {
+        target = std::max(5000, active_bitrate_ * 4 / 5);
+        healthy_intervals_ = 0;
+    } else if (loss < 0.1 && ++healthy_intervals_ >= 6) {
+        target = std::min(config_.bitrate, active_bitrate_ + 1000);
+        healthy_intervals_ = 0;
+    }
+    if (target == active_bitrate_)
+        return;
+    active_bitrate_ = target;
+    setting(encoder_, "bitrate", std::to_string(target));
+}
 std::string Media::capabilities() {
     std::ostringstream s;
     s << gst_version_string() << "\n";
-    for (auto n : {"webrtcbin", "nicesrc", "nicesink", "dtlsenc", "srtpenc", "sctpenc",
-                   "d3d11screencapturesrc", "nvd3d11h264enc", "nvd3d11h265enc", "nvd3d11av1enc",
-                   "amfh264enc", "qsvh264enc", "d3d11h264dec", "d3d11h265dec", "d3d11av1dec",
-                   "wasapi2src", "opusenc", "opusdec", "h264parse", "h265parse", "rtph264depay",
-                   "rtph265depay", "rtpopusdepay", "osxaudiosink", "appsink",
-                   "vtenc_h264_hw", "vtenc_h265_hw", "vtdec_hw", "videotestsrc", "audiotestsrc",
-                   "av1parse", "rtpav1depay"})
+    for (auto n : {"webrtcbin",
+                   "nicesrc",
+                   "nicesink",
+                   "dtlsenc",
+                   "srtpenc",
+                   "sctpenc",
+                   "d3d11screencapturesrc",
+                   "nvd3d11h264enc",
+                   "nvd3d11h265enc",
+                   "nvd3d11av1enc",
+                   "amfh264enc",
+                   "qsvh264enc",
+                   "d3d11h264dec",
+                   "d3d11h265dec",
+                   "d3d11av1dec",
+                   "wasapi2src",
+                   "opusenc",
+                   "opusdec",
+                   "h264parse",
+                   "h265parse",
+                   "rtph264depay",
+                   "rtph265depay",
+                   "rtpopusdepay",
+                   "osxaudiosink",
+                   "appsink",
+                   "vtenc_h264_hw",
+                   "vtenc_h265_hw",
+                   "vtdec_hw",
+                   "videotestsrc",
+                   "audiotestsrc",
+                   "av1parse",
+                   "rtpav1depay"})
         s << n << ": " << (exists(n) ? "available" : "unavailable") << '\n';
     return s.str();
 }

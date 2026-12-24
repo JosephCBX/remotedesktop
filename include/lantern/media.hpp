@@ -29,11 +29,16 @@ class Media {
     std::vector<std::pair<unsigned, std::string>> pending_ice_;
     bool remote_description_ = false;
     uint64_t previous_render_count_ = 0, previous_render_time_ = 0, started_ = now_us();
+    uint64_t next_render_read_ = 0;
     std::atomic<uint64_t> encoded_bytes_ = 0;
     std::atomic<double> presented_fps_ = 0;
     std::map<uint64_t, uint64_t> encode_times_, decode_times_;
     std::optional<uint64_t> encode_pts_offset_;
     std::optional<double> rtt_ms_, jitter_ms_, loss_percent_;
+    std::optional<double> inbound_packets_, inbound_lost_, interval_loss_;
+    std::optional<double> baseline_input_rtt_;
+    std::atomic<uint64_t> input_probe_ = 0;
+    std::atomic<double> latest_input_rtt_ = -1;
     int active_bitrate_ = 0;
     unsigned healthy_intervals_ = 0;
     bool gates_open_ = false;
@@ -48,13 +53,16 @@ class Media {
 
   public:
     Stage captured, encoded, decoded, submitted, decoded_audio;
-    Samples encode_latency, decode_latency, input_latency;
+    Samples encode_latency, decode_latency, input_latency, input_round_trip;
     std::atomic<uint64_t> input_packets = 0;
     Media(Config, bool host, Hooks, std::function<void(char, const std::string&)>);
     ~Media();
     void offer();
     void signal(char, const std::string&);
     void send_input(const InputState&, bool reliable);
+    void probe_input();
+    std::string network_feedback() const;
+    void apply_network_feedback(const std::string& report);
     void tick();
     std::string statistics();
     std::string csv_row();
