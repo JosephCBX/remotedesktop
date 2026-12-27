@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <commctrl.h>
 #include <dwmapi.h>
-#include <sstream>
+#include <shobjidl.h>
 #include <windows.h>
 #include <windowsx.h>
 
@@ -86,6 +86,9 @@ enum {
     ID_CONNECT,
     ID_DISCOVER,
     ID_COPY,
+    ID_NEW_CODE,
+    ID_ALLOW_DEVICE,
+    ID_DENY_DEVICE,
     ID_DISCONNECT,
     ID_RESOLUTION,
     ID_FPS,
@@ -109,12 +112,20 @@ enum {
 struct Update {
     int type;
     std::string text;
+    uint64_t request = 0;
+    std::vector<Discovered> nearby;
+    std::optional<ConnectionDetails> connection;
+};
+struct SavedHost {
+    ConnectionDetails connection;
+    std::string name;
 };
 class WindowApp {
   public:
     enum class Page { Connect, Host };
     HWND stream_stats = nullptr, main = nullptr, stream = nullptr, status = nullptr,
          stats = nullptr, pair = nullptr, ip = nullptr, code = nullptr, hosts = nullptr,
+         saved_hosts = nullptr, approval = nullptr,
          resolution = nullptr, fps = nullptr, bitrate = nullptr, slider = nullptr, codec = nullptr,
          monitor = nullptr, audio = nullptr, gaming = nullptr, overlay = nullptr,
          release_key = nullptr, network_buffer = nullptr, host_fps = nullptr,
@@ -129,7 +140,8 @@ class WindowApp {
     std::thread discover_worker;
     bool discovering = false, joining = false, input_active = false, desktop_position = false;
     std::optional<ConnectionDetails> pending_connection;
-    std::string host_pairing;
+    std::string host_pairing, forgotten_fingerprint;
+    uint64_t approval_request = 0, code_expires = 0;
     uint16_t hosting_port = 47990;
     InputState input;
     bool captured = false, client_connected = false, fullscreen = false;
@@ -141,6 +153,8 @@ class WindowApp {
     RECT windowed{};
     uint64_t last_heartbeat = 0;
     std::vector<Discovered> discovered;
+    std::vector<SavedHost> saved_devices;
+    static constexpr auto saved_prefix = "saved-device/";
     std::optional<Page> building_page;
     std::array<std::vector<HWND>, 2> page_controls;
     HWND control(const wchar_t* cls, const wchar_t* label, int x, int y, int w, int h, int id = 0,
@@ -258,7 +272,7 @@ class WindowApp {
     }
     void draw_button(const DRAWITEMSTRUCT& item) {
         const bool primary = item.CtlID == ID_CONNECT || item.CtlID == ID_HOST ||
-                             item.CtlID == ID_PASTE_INVITE || item.CtlID == ID_COPY;
+                             item.CtlID == ID_NEW_CODE || item.CtlID == ID_ALLOW_DEVICE;
         const bool disabled = item.itemState & ODS_DISABLED;
         const bool pressed = item.itemState & ODS_SELECTED;
         const COLORREF fill = disabled  ? RGB(29, 38, 57)
@@ -305,7 +319,112 @@ class WindowApp {
         return c;
     }
     void update(int type, const std::string& s) {
-        PostMessageW(main, WM_APP + 1, 0, reinterpret_cast<LPARAM>(new Update{type, s}));
+        post_update({type, s});
+    }
+    void post_update(Update change) {
+        auto message = std::make_unique<Update>(std::move(change));
+        if (PostMessageW(main, WM_APP + 1, 0, reinterpret_cast<LPARAM>(message.get())))
+            message.release();
+    }
+    static int selected(HWND combo_box) {
+        return int(SendMessageW(combo_box, CB_GETCURSEL, 0, 0));
+    }
+    void select_saved_host(int index) {
+        SendMessageW(saved_hosts, CB_SETCURSEL, index, 0);
+        SendMessageW(hosts, CB_SETCURSEL, -1, 0);
+        const bool valid = index >= 0 && size_t(index) < saved_devices.size();
+        EnableWindow(GetDlgItem(main, ID_FORGET_HOST), valid);
+        if (valid) {
+            SetWindowTextW(ip, wide(saved_devices[index].connection.endpoint()).c_str());
+            SetWindowTextW(code, L"");
+        }
+    }
+    void select_nearby_host(int index) {
+        select_saved_host(-1);
+        SendMessageW(hosts, CB_SETCURSEL, index, 0);
+        if (index >= 0 && size_t(index) < discovered.size()) {
+            const auto& host = discovered[index];
+            SetWindowTextW(ip, wide(host.ip + ":" + std::to_string(host.port)).c_str());
+        }
+    }
+    void refresh_saved_hosts(std::string preferred = {}) {
+        saved_devices.clear();
+        if (auto last = read_secret("last-host"); last && preferred.empty())
+            preferred = connection_details("", *last).pairing.substr(0, 64);
+        for (const auto& [fingerprint, entry] : list_secrets(saved_prefix)) {
+            try {
+                const auto separator = entry.find('\n');
+                auto connection = connection_details("", entry.substr(0, separator));
+                if (connection.pairing.substr(0, 64) != fingerprint)
+                    continue;
+                auto name = separator == std::string::npos ? connection.ip : entry.substr(separator + 1);
+                saved_devices.push_back({std::move(connection), std::move(name)});
+            } catch (const std::exception&) {
+                // A damaged entry should not prevent opening the rest of the saved devices.
+            }
+        }
+        std::sort(saved_devices.begin(), saved_devices.end(), [](const auto& a, const auto& b) {
+            return a.name < b.name;
+        });
+        SendMessageW(saved_hosts, CB_RESETCONTENT, 0, 0);
+        int index_to_select = -1;
+        for (size_t index = 0; index < saved_devices.size(); ++index) {
+            const auto& device = saved_devices[index];
+            const auto label = wide(device.name + " · " + device.connection.ip);
+            SendMessageW(saved_hosts, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            if (device.connection.pairing.starts_with(preferred) && !preferred.empty())
+                index_to_select = int(index);
+        }
+        if (saved_devices.empty()) {
+            SendMessageW(saved_hosts, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"No saved devices yet"));
+            EnableWindow(saved_hosts, FALSE);
+        } else {
+            EnableWindow(saved_hosts, TRUE);
+            if (index_to_select < 0)
+                index_to_select = 0;
+        }
+        select_saved_host(index_to_select);
+    }
+    void save_connected_device(const ConnectionDetails& details) {
+        const auto fingerprint = details.pairing.substr(0, 64);
+        if (fingerprint == forgotten_fingerprint)
+            return;
+        const auto key = std::string(saved_prefix) + fingerprint;
+        auto name = details.ip;
+        const auto current = read_secret(key);
+        if (current) {
+            auto separator = current->find('\n');
+            if (separator != std::string::npos)
+                name = current->substr(separator + 1);
+        }
+        for (const auto& host : discovered)
+            if (host.fingerprint == fingerprint && host.ip == details.ip && !host.name.empty()) {
+                name = host.name;
+                break;
+            }
+        const auto entry = details.invite() + "\n" + name;
+        if (current != entry)
+            save_secret(key, entry);
+        remember_connection(details);
+        refresh_saved_hosts(fingerprint);
+    }
+    void set_pairing_request(uint64_t request, const std::string& check) {
+        approval_request = request;
+        SetWindowTextW(approval, request ? wide("Match " + check + " on the other PC before allowing.").c_str()
+                                         : L"");
+        EnableWindow(GetDlgItem(main, ID_ALLOW_DEVICE), request != 0);
+        EnableWindow(GetDlgItem(main, ID_DENY_DEVICE), request != 0);
+        EnableWindow(GetDlgItem(main, ID_NEW_CODE), !request && !host_pairing.empty());
+        if (request) {
+            code_expires = 0;
+            SetWindowTextW(pair, L"Pairing request received");
+            TabCtrl_SetCurSel(tabs, int(Page::Host));
+            select_page();
+            FLASHWINFO flash{sizeof(flash), main, FLASHW_TRAY, 3, 0};
+            FlashWindowEx(&flash);
+        } else if (!host_pairing.empty()) {
+            SetWindowTextW(pair, L"Generate a 4-digit code to pair another PC.");
+        }
     }
     SIZE display_resolution() const {
         MONITORINFO info{sizeof(info)};
@@ -387,22 +506,25 @@ class WindowApp {
     void create_connect_page() {
         building_page = Page::Connect;
         section(L"Connect to a PC", 151);
-        hosts = control(L"COMBOBOX", L"", 26, 185, 420, 180, 0,
-                        CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP);
-        control(L"BUTTON", L"Refresh hosts", 460, 185, 130, 31, ID_DISCOVER, WS_TABSTOP);
-        control(L"BUTTON", L"Paste invite", 624, 185, 166, 31, ID_PASTE_INVITE, WS_TABSTOP);
-        label(L"Host address", 26, 229, 250);
+        label(L"Saved devices", 26, 181, 250);
+        label(L"Nearby hosts", 299, 181, 335);
+        saved_hosts = combo({}, -1, 26, 204, 250, 0);
+        hosts = combo({L"Looking for hosts…"}, 0, 298, 204, 330, 0);
+        control(L"BUTTON", L"Refresh hosts", 641, 203, 149, 29, ID_DISCOVER, WS_TABSTOP);
+        label(L"Host address", 26, 233, 250);
         ip = control(L"EDIT", L"", 26, 254, 250, 30, 0, ES_AUTOHSCROLL | WS_TABSTOP);
         SendMessageW(ip, EM_SETCUEBANNER, FALSE,
                      reinterpret_cast<LPARAM>(L"Select a host or enter its address"));
-        label(L"Invite or pairing code", 298, 229, 450);
+        label(L"Pairing code or invite", 298, 233, 330);
         code =
-            control(L"EDIT", L"", 298, 254, 492, 30, 0, ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP);
+            control(L"EDIT", L"", 298, 254, 330, 30, 0, ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP);
         SendMessageW(code, EM_SETCUEBANNER, FALSE,
-                     reinterpret_cast<LPARAM>(L"Leave empty for your saved host"));
+                     reinterpret_cast<LPARAM>(L"4-digit code for a new device"));
+        control(L"BUTTON", L"Paste invite", 641, 253, 149, 31, ID_PASTE_INVITE, WS_TABSTOP);
         control(L"BUTTON", L"Connect", 26, 301, 155, 36, ID_CONNECT, WS_TABSTOP);
         control(L"BUTTON", L"Disconnect", 193, 301, 155, 36, ID_DISCONNECT, WS_TABSTOP);
-        control(L"BUTTON", L"Forget saved host", 624, 301, 166, 36, ID_FORGET_HOST, WS_TABSTOP);
+        control(L"BUTTON", L"Forget device", 641, 301, 149, 36, ID_FORGET_HOST, WS_TABSTOP);
+        EnableWindow(GetDlgItem(main, ID_FORGET_HOST), FALSE);
 
         section(L"Stream settings", 365);
         control(L"BUTTON", L"Balanced quality", 359, 360, 148, 33, ID_BALANCED_PROFILE, WS_TABSTOP);
@@ -456,11 +578,16 @@ class WindowApp {
         startup = control(L"BUTTON", L"Host at Windows sign-in", 385, 190, 280, 28, ID_STARTUP,
                           BS_AUTOCHECKBOX | WS_TABSTOP);
         section(L"Pair a device", 248);
-        pair = control(L"STATIC", L"Start hosting to create an invite.", 26, 290, 580, 24);
-        control(L"BUTTON", L"Copy invite", 624, 284, 166, 30, ID_COPY, WS_TABSTOP);
-        EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
-        label(L"Send the invite privately. The other PC only needs to pair once.", 26, 327, 580);
-        control(L"BUTTON", L"Reset pairing", 624, 324, 166, 30, ID_RESET_PAIRING, WS_TABSTOP);
+        pair = control(L"STATIC", L"Start hosting to pair a device.", 26, 289, 400, 24);
+        SendMessageW(pair, WM_SETFONT, reinterpret_cast<WPARAM>(section_font), TRUE);
+        control(L"BUTTON", L"New 4-digit code", 432, 284, 165, 30, ID_NEW_CODE, WS_TABSTOP);
+        control(L"BUTTON", L"Copy invite", 609, 284, 181, 30, ID_COPY, WS_TABSTOP);
+        approval = control(L"STATIC", L"", 26, 333, 470, 30);
+        control(L"BUTTON", L"Allow", 500, 324, 90, 30, ID_ALLOW_DEVICE, WS_TABSTOP);
+        control(L"BUTTON", L"Deny", 600, 324, 77, 30, ID_DENY_DEVICE, WS_TABSTOP);
+        control(L"BUTTON", L"Reset pairing", 687, 324, 103, 30, ID_RESET_PAIRING, WS_TABSTOP);
+        for (const int id : {ID_NEW_CODE, ID_COPY, ID_ALLOW_DEVICE, ID_DENY_DEVICE})
+            EnableWindow(GetDlgItem(main, id), FALSE);
 
         section(L"Host settings", 365);
         label(L"Monitor", 26, 404, 147);
@@ -504,7 +631,7 @@ class WindowApp {
         create_host_page();
         TabCtrl_SetCurSel(tabs, 0);
         select_page();
-        status = control(L"STATIC", L"Ready. Select a host or paste an invite.", 26, 594, 764, 30);
+        status = control(L"STATIC", L"Select a saved device or pair with a nearby host.", 26, 594, 764, 30);
         stats = control(
             L"EDIT",
             L"Statistics appear when a stream connects.\r\n"
@@ -522,6 +649,14 @@ class WindowApp {
         events.listening = [this](uint16_t port) { update(5, std::to_string(port)); };
         events.statistics = [this](const auto& s) { update(2, s); };
         events.connected = [this](bool b) { update(3, b ? "1" : "0"); };
+        events.pairing_request = [this](uint64_t request, const std::string& check) {
+            post_update({6, check, request});
+        };
+        events.device_paired = [this](const ConnectionDetails& details) {
+            Update update{7, {}};
+            update.connection = details;
+            post_update(std::move(update));
+        };
         engine = std::make_unique<Engine>(hooks, events);
         stream_stats =
             CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_LAYERED, L"STATIC", L"", WS_CHILD, 10, 10,
@@ -552,10 +687,11 @@ class WindowApp {
             }
             if (auto saved = read_secret("last-host")) {
                 auto details = connection_details("", *saved);
-                SetWindowTextW(ip, wide(details.endpoint()).c_str());
-                SetWindowTextW(status,
-                               L"Saved host ready. Select Connect without entering a code.");
+                const auto key = std::string(saved_prefix) + details.pairing.substr(0, 64);
+                if (!read_secret(key))
+                    save_secret(key, details.invite() + "\n" + details.ip);
             }
+            refresh_saved_hosts();
         } catch (const std::exception& e) {
             SetWindowTextW(status, wide(e.what()).c_str());
         }
@@ -760,6 +896,8 @@ class WindowApp {
                 joining = false;
                 ShowWindow(stream, SW_HIDE);
                 host_pairing.clear();
+                code_expires = 0;
+                set_pairing_request(0, {});
                 SetWindowTextW(pair, L"Creating an invite…");
                 EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
                 SetWindowTextW(status, L"Starting the host…");
@@ -788,11 +926,19 @@ class WindowApp {
                 }
                 break;
             case ID_FORGET_HOST:
-                forget_secret("last-host");
-                pending_connection.reset();
-                SetWindowTextW(ip, L"");
-                SetWindowTextW(code, L"");
-                SetWindowTextW(status, L"Saved host forgotten.");
+                if (const int index = selected(saved_hosts);
+                    index >= 0 && size_t(index) < saved_devices.size()) {
+                    const auto fingerprint = saved_devices[index].connection.pairing.substr(0, 64);
+                    forget_secret(std::string(saved_prefix) + fingerprint);
+                    if (auto last = read_secret("last-host");
+                        last && connection_details("", *last).pairing.starts_with(fingerprint))
+                        forget_secret("last-host");
+                    forgotten_fingerprint = fingerprint;
+                    SetWindowTextW(ip, L"");
+                    SetWindowTextW(code, L"");
+                    refresh_saved_hosts();
+                    SetWindowTextW(status, L"Device removed from this PC.");
+                }
                 break;
             case ID_STOP:
             case ID_DISCONNECT:
@@ -801,7 +947,9 @@ class WindowApp {
                 joining = false;
                 pending_connection.reset();
                 host_pairing.clear();
-                SetWindowTextW(pair, L"Start hosting to create an invite.");
+                code_expires = 0;
+                set_pairing_request(0, {});
+                SetWindowTextW(pair, L"Start hosting to pair a device.");
                 EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
                 client_connected = false;
                 ShowWindow(stream, SW_HIDE);
@@ -809,19 +957,56 @@ class WindowApp {
                 break;
             case ID_CONNECT: {
                 auto c = config();
-                auto details = saved_connection(text(ip), text(code));
+                auto address = text(ip);
+                auto entered = text(code);
+                ConnectionDetails details;
+                std::string short_code;
+                if (is_pairing_code(entered)) {
+                    const auto host = std::find_if(discovered.begin(), discovered.end(),
+                        [&](const Discovered& candidate) {
+                            return address == candidate.ip + ":" + std::to_string(candidate.port) ||
+                                   (address == candidate.ip && candidate.port == 47990);
+                        });
+                    if (host == discovered.end() || host->fingerprint.empty())
+                        throw std::runtime_error("Select the nearby host, or paste its private invite.");
+                    details = {host->ip, host->fingerprint, host->port};
+                    short_code = std::move(entered);
+                } else if (!entered.empty()) {
+                    details = connection_details(address, entered);
+                } else {
+                    const auto index = selected(saved_hosts);
+                    if (index < 0 || size_t(index) >= saved_devices.size() ||
+                        address != saved_devices[index].connection.endpoint())
+                        throw std::runtime_error("Select a saved device or enter the nearby host's 4-digit code.");
+                    details = saved_devices[index].connection;
+                }
                 unlock();
                 joining = true;
-                pending_connection = details;
+                pending_connection.reset();
+                forgotten_fingerprint.clear();
                 input = InputState{};
                 input.gaming = c.gaming;
                 video_size = {};
                 host_pairing.clear();
-                SetWindowTextW(pair, L"Start hosting to create an invite.");
+                code_expires = 0;
+                set_pairing_request(0, {});
+                SetWindowTextW(pair, L"Start hosting to pair a device.");
                 EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
-                engine->connect(details.ip, details.pairing, c, details.port);
+                engine->connect(details.ip, details.pairing, c, details.port, true, short_code);
                 break;
             }
+            case ID_NEW_CODE: {
+                const auto pin = engine->new_pairing_code();
+                code_expires = now_us() + 120000000;
+                SetWindowTextW(pair, wide("Pairing code  " + pin + "   ·   Expires in 2 minutes").c_str());
+                break;
+            }
+            case ID_ALLOW_DEVICE:
+            case ID_DENY_DEVICE:
+                engine->respond_to_pairing(approval_request, id == ID_ALLOW_DEVICE);
+                EnableWindow(GetDlgItem(main, ID_ALLOW_DEVICE), FALSE);
+                EnableWindow(GetDlgItem(main, ID_DENY_DEVICE), FALSE);
+                break;
             case ID_FAST_PROFILE:
             case ID_ULTRA_PROFILE:
             case ID_BALANCED_PROFILE: {
@@ -879,6 +1064,7 @@ class WindowApp {
                     CloseClipboard();
                 }
                 auto details = connection_details(text(ip), narrow(value));
+                select_saved_host(-1);
                 SetWindowTextW(ip, wide(details.ip + ":" + std::to_string(details.port)).c_str());
                 SetWindowTextW(code, wide(details.pairing).c_str());
                 SetWindowTextW(status, L"Invite loaded. Select Connect to start streaming.");
@@ -893,14 +1079,12 @@ class WindowApp {
                 discovering = true;
                 EnableWindow(GetDlgItem(main, ID_DISCOVER), FALSE);
                 discover_worker = std::thread([this] {
+                    Update result{4, {}};
                     try {
-                        std::ostringstream s;
-                        for (const auto& h : discover(1000))
-                            s << h.ip << ' ' << h.port << ' ' << h.name << '\n';
-                        update(4, s.str());
+                        result.nearby = discover(1000);
                     } catch (const std::exception&) {
-                        update(4, "");
                     }
+                    post_update(std::move(result));
                 });
                 break;
             case ID_GAMING:
@@ -1019,12 +1203,12 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
         break;
     }
     case WM_COMMAND:
-        if (HIWORD(w) == CBN_SELCHANGE && reinterpret_cast<HWND>(l) == app->hosts) {
-            auto i = SendMessageW(app->hosts, CB_GETCURSEL, 0, 0);
-            if (i >= 0 && size_t(i) < app->discovered.size()) {
-                const auto& host = app->discovered[i];
-                SetWindowTextW(app->ip, wide(host.ip + ":" + std::to_string(host.port)).c_str());
-            }
+        if (HIWORD(w) == CBN_SELCHANGE) {
+            const auto changed = reinterpret_cast<HWND>(l);
+            if (changed == app->hosts)
+                app->select_nearby_host(app->selected(changed));
+            else if (changed == app->saved_hosts)
+                app->select_saved_host(app->selected(changed));
         } else if (HIWORD(w) == BN_CLICKED)
             app->command(LOWORD(w));
         return 0;
@@ -1034,6 +1218,10 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
                            std::to_wstring(SendMessageW(app->slider, TBM_GETPOS, 0, 0)).c_str());
         return 0;
     case WM_TIMER:
+        if (app->code_expires && now_us() >= app->code_expires) {
+            app->code_expires = 0;
+            SetWindowTextW(app->pair, L"Code expired. Generate a new code.");
+        }
         if (app->client_connected && app->input_active && now_us() - app->last_heartbeat > 50000) {
             app->transmit(true);
             if (app->input.gaming || app->desktop_position)
@@ -1047,7 +1235,7 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
             SetWindowTextW(app->status, wide(u->text).c_str());
         else if (u->type == 1) {
             app->host_pairing = std::move(u->text);
-            SetWindowTextW(app->pair, L"Private invite ready to copy.");
+            app->set_pairing_request(0, {});
             EnableWindow(GetDlgItem(h, ID_COPY), TRUE);
         } else if (u->type == 2) {
             SetWindowTextW(app->stats, wide(u->text).c_str());
@@ -1060,9 +1248,8 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
             if (app->client_connected) {
                 try {
                     if (app->pending_connection) {
-                        remember_connection(*app->pending_connection);
-                        SetWindowTextW(app->ip, wide(app->pending_connection->endpoint()).c_str());
-                        SetWindowTextW(app->code, L"");
+                        app->save_connected_device(*app->pending_connection);
+                        app->pending_connection.reset();
                     }
                 } catch (const std::exception& e) {
                     SetWindowTextW(app->status, wide(e.what()).c_str());
@@ -1075,29 +1262,36 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
         } else if (u->type == 4) {
             app->discovering = false;
             EnableWindow(GetDlgItem(h, ID_DISCOVER), TRUE);
-            app->discovered.clear();
+            const auto address = text(app->ip);
+            app->discovered = std::move(u->nearby);
             SendMessageW(app->hosts, CB_RESETCONTENT, 0, 0);
-            std::istringstream s(u->text);
-            std::string ip, name;
-            unsigned port;
-            while (s >> ip >> port) {
-                std::getline(s, name);
-                app->discovered.push_back({ip, name, uint16_t(port)});
-                auto label = wide(name + "  " + ip);
+            int matching = -1;
+            for (size_t index = 0; index < app->discovered.size(); ++index) {
+                const auto& host = app->discovered[index];
+                auto label = wide(host.name + " · " + host.ip);
                 SendMessageW(app->hosts, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+                if (address == host.ip + ":" + std::to_string(host.port))
+                    matching = int(index);
             }
             if (app->discovered.empty()) {
                 SendMessageW(
                     app->hosts, CB_ADDSTRING, 0,
                     reinterpret_cast<LPARAM>(L"No hosts found · Paste an invite to connect"));
                 SendMessageW(app->hosts, CB_SETCURSEL, 0, 0);
-            } else if (text(app->ip).empty()) {
-                SendMessageW(app->hosts, CB_SETCURSEL, 0, 0);
-                const auto& host = app->discovered.front();
-                SetWindowTextW(app->ip, wide(host.ip + ":" + std::to_string(host.port)).c_str());
+            } else if (app->selected(app->saved_hosts) < 0) {
+                if (address.empty())
+                    app->select_nearby_host(0);
+                else
+                    SendMessageW(app->hosts, CB_SETCURSEL, matching, 0);
             }
         } else if (u->type == 5) {
             app->hosting_port = uint16_t(std::stoi(u->text));
+        } else if (u->type == 6) {
+            if (!app->host_pairing.empty())
+                app->set_pairing_request(u->request, u->text);
+        } else if (u->type == 7) {
+            if (app->joining)
+                app->pending_connection = std::move(u->connection);
         }
         return 0;
     }
@@ -1147,17 +1341,22 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, msg, w, l);
 }
 int native_app() {
+    SetCurrentProcessExplicitAppUserModelID(L"Lantern.Stream");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     INITCOMMONCONTROLSEX init{sizeof(init), ICC_BAR_CLASSES | ICC_TAB_CLASSES};
     InitCommonControlsEx(&init);
     WindowApp instance;
     app = &instance;
-    WNDCLASSW cls{};
+    WNDCLASSEXW cls{sizeof(cls)};
     cls.lpfnWndProc = procedure;
     cls.hInstance = GetModuleHandleW(nullptr);
     cls.lpszClassName = L"LanternNative";
     cls.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    RegisterClassW(&cls);
+    cls.hIcon = LoadIconW(cls.hInstance, MAKEINTRESOURCEW(101));
+    cls.hIconSm = static_cast<HICON>(LoadImageW(
+        cls.hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+    RegisterClassExW(&cls);
     constexpr DWORD main_style =
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT window_size{0, 0, 816, 720};

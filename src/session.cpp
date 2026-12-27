@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <openssl/rand.h>
 #include <stdexcept>
 
 namespace lantern {
@@ -23,6 +24,91 @@ void Engine::stop() {
     if (worker_.joinable())
         worker_.join();
     publish(nullptr);
+    std::lock_guard lock(pairing_mutex_);
+    short_code_.clear();
+    code_expires_ = pairing_request_ = 0;
+    pairing_approved_.reset();
+}
+std::string Engine::new_pairing_code() {
+    std::lock_guard lock(pairing_mutex_);
+    if (stop_ || !events_.pairing_request || pairing_request_)
+        throw std::runtime_error("Finish the current pairing request first.");
+    uint16_t random;
+    do {
+        if (RAND_priv_bytes(reinterpret_cast<unsigned char*>(&random), sizeof(random)) != 1)
+            throw std::runtime_error("Could not generate a pairing code.");
+    } while (random >= 60000);
+    short_code_ = std::to_string(10000 + random % 10000).substr(1);
+    code_expires_ = now_us() + 120000000;
+    code_attempts_ = 5;
+    return short_code_;
+}
+void Engine::respond_to_pairing(uint64_t request, bool approved) {
+    std::lock_guard lock(pairing_mutex_);
+    if (request && request == pairing_request_ && !pairing_approved_.has_value())
+        pairing_approved_ = approved;
+}
+void Engine::approve_new_device(TlsConnection& tls, const std::string& code) {
+    const auto request = now_us();
+    {
+        std::lock_guard lock(pairing_mutex_);
+        if (!events_.pairing_request || short_code_.empty() || request >= code_expires_ ||
+            !code_attempts_)
+            throw std::runtime_error("No active pairing code. Generate a new code on the host.");
+        --code_attempts_;
+        if (!is_pairing_code(code) || !constant_equal(code, short_code_))
+            throw std::runtime_error("Incorrect pairing code. Check the code on the host.");
+        short_code_.clear();
+        pairing_request_ = request;
+        pairing_approved_.reset();
+    }
+    auto clear_request = [&] {
+        {
+            std::lock_guard lock(pairing_mutex_);
+            pairing_request_ = 0;
+            pairing_approved_.reset();
+        }
+        events_.pairing_request(0, {});
+    };
+    try {
+        events_.pairing_request(request, tls.pairing_check());
+        while (!stop_ && now_us() - request < 60000000) {
+            std::optional<bool> approved;
+            {
+                std::lock_guard lock(pairing_mutex_);
+                approved = pairing_approved_;
+            }
+            if (approved.has_value()) {
+                if (!*approved)
+                    throw std::runtime_error("The host declined pairing.");
+                clear_request();
+                return;
+            }
+            if (!tls.pump().empty())
+                throw std::runtime_error("Unexpected message during pairing.");
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        throw std::runtime_error("Pairing approval expired. Generate a new code on the host.");
+    } catch (...) {
+        clear_request();
+        throw;
+    }
+}
+std::string Engine::exchange_pairing_code(TlsConnection& tls, const std::string& code) {
+    tls.send('K', code);
+    status("On the host, choose Allow if this match code agrees: " + tls.pairing_check());
+    const auto start = now_us();
+    while (!stop_ && now_us() - start < 65000000) {
+        for (const auto& [type, body] : tls.pump()) {
+            if (type == 'T' && body.size() == 64 && unhex(body))
+                return body;
+            if (type == 'E')
+                throw std::runtime_error(body);
+            throw std::runtime_error("Unexpected pairing response.");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    throw std::runtime_error("Pairing approval expired. Generate a new code on the host.");
 }
 void Engine::input(const InputState& s, bool reliable) {
     std::lock_guard lock(media_mutex_);
@@ -75,6 +161,13 @@ void Engine::session(TlsConnection& tls, bool host, Config c, std::string token,
                     throw std::runtime_error("Host reported: " + body);
                 if (!authorized) {
                     if (host) {
+                        if (type == 'K') {
+                            approve_new_device(tls, body);
+                            tls.send('T', token);
+                            last_received = now_us();
+                            deadline = last_received + 10000000;
+                            continue;
+                        }
                         auto p = body.find('\n');
                         if (type != 'H' || p != 64 || !constant_equal(body.substr(0, p), token))
                             throw std::runtime_error(
@@ -206,7 +299,7 @@ void Engine::host(Config c, uint16_t port, bool loopback, bool remember) {
             if (events_.pairing)
                 events_.pairing(identity.pairing());
             status("Hosting at " + local_addresses() + ":" + std::to_string(listening_port) +
-                   ". Share the pairing code privately with your client.");
+                   ". Ready for a connection.");
             while (!stop_) {
                 auto s = accept_tcp(listener, 100);
                 if (s == invalid_socket)
@@ -231,39 +324,48 @@ void Engine::host(Config c, uint16_t port, bool loopback, bool remember) {
     });
 }
 void Engine::connect(const std::string& ip, const std::string& pairing, Config c, uint16_t port,
-                     bool reconnect) {
+                     bool reconnect, const std::string& short_code) {
     stop();
     c.validate();
     stop_ = false;
-    worker_ = std::thread([this, ip, pairing, c, port, reconnect] {
+    worker_ = std::thread([this, ip, pairing, c, port, reconnect, short_code] {
         int attempts = 0;
         bool ever_connected = false;
         auto address = ip;
         auto endpoint_port = port;
+        auto credentials = pairing;
         while (!stop_) {
             try {
                 status(attempts ? "Reconnecting..." : "Connecting...");
                 std::unique_ptr<TlsConnection> tls;
                 try {
                     tls = std::make_unique<TlsConnection>(connect_tcp(address, endpoint_port),
-                                                          nullptr, pairing);
+                                                          nullptr, credentials);
                 } catch (const std::exception&) {
                     if (stop_)
                         break;
                     auto alternatives = discover();
                     auto match = std::find_if(
                         alternatives.begin(), alternatives.end(), [&](const auto& host) {
-                            return host.fingerprint == pairing.substr(0, 64) &&
+                            return host.fingerprint == credentials.substr(0, 64) &&
                                    (host.ip != address || host.port != endpoint_port);
                         });
                     if (match == alternatives.end())
                         throw;
                     tls = std::make_unique<TlsConnection>(connect_tcp(match->ip, match->port),
-                                                          nullptr, pairing);
+                                                          nullptr, credentials);
                     address = match->ip;
                     endpoint_port = match->port;
                 }
-                session(*tls, false, c, pairing.substr(65), &ever_connected);
+                if (!short_code.empty() && credentials.size() == 64) {
+                    auto token = exchange_pairing_code(*tls, short_code);
+                    credentials += ":" + token;
+                }
+                if (credentials.size() != 129)
+                    throw std::runtime_error("A full invite or a valid 4-digit code is required.");
+                if (events_.device_paired)
+                    events_.device_paired({address, credentials, endpoint_port});
+                session(*tls, false, c, credentials.substr(65), &ever_connected);
                 if (!reconnect || !ever_connected)
                     break;
             } catch (const std::exception& e) {
@@ -359,15 +461,95 @@ int pairing_storage_test() {
         if (constant_equal(first, Identity(true, name).pairing()))
             throw std::runtime_error("Reset did not revoke the old pairing.");
         forget_secret(name);
+#ifdef _WIN32
+        const auto prefix = name + "/";
+        auto first_host = "lantern://192.168.1.8:47990/" + first;
+        auto second_host = "lantern://192.168.1.9:47990/" + Identity().pairing();
+        save_secret(prefix + "first", first_host);
+        save_secret(prefix + "second", second_host);
+        auto stored = list_secrets(prefix);
+        forget_secret(prefix + "first");
+        auto remaining = list_secrets(prefix);
+        forget_secret(prefix + "second");
+        if (stored.size() != 2 || remaining.size() != 1 || remaining.front().first != "second" ||
+            remaining.front().second != second_host)
+            throw std::runtime_error("Saved-device storage did not keep independent hosts.");
+#endif
     } catch (...) {
         try {
             forget_secret(name);
+#ifdef _WIN32
+            forget_secret(name + "/first");
+            forget_secret(name + "/second");
+#endif
         } catch (...) {
         }
         throw;
     }
     std::cout << "PASS: protected host identity survives reload and reset revokes it\n";
     return 0;
+}
+static void short_pairing_test() {
+    constexpr uint16_t port = 47993;
+    std::mutex mutex;
+    std::string invite, expected_check;
+    bool allow = false;
+    Events events;
+    events.pairing = [&](const std::string& value) {
+        std::lock_guard lock(mutex);
+        invite = value;
+    };
+    std::unique_ptr<Engine> host;
+    events.pairing_request = [&](uint64_t request, const std::string& check) {
+        if (!request)
+            return;
+        std::lock_guard lock(mutex);
+        host->respond_to_pairing(request, allow && check == expected_check);
+    };
+    host = std::make_unique<Engine>(Hooks{}, events);
+    host->host(Config{}, port, true);
+    auto deadline = now_us() + 3000000;
+    std::string pairing;
+    while (now_us() < deadline) {
+        {
+            std::lock_guard lock(mutex);
+            pairing = invite;
+        }
+        if (!pairing.empty())
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (pairing.empty())
+        throw std::runtime_error("Short pairing test host did not start.");
+    auto request = [&](const std::string& code, bool approve) {
+        TlsConnection client(connect_tcp("127.0.0.1", port), nullptr, pairing.substr(0, 64));
+        {
+            std::lock_guard lock(mutex);
+            allow = approve;
+            expected_check = client.pairing_check();
+        }
+        client.send('K', code);
+        const auto end = now_us() + 3000000;
+        do {
+            auto messages = client.pump();
+            if (!messages.empty())
+                return messages.front();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (now_us() < end);
+        throw std::runtime_error("Short pairing test did not receive a response.");
+    };
+    const auto pin = host->new_pairing_code();
+    const auto wrong = pin == "0000" ? "0001" : "0000";
+    auto [wrong_type, wrong_error] = request(wrong, true);
+    auto [denied_type, denied_error] = request(pin, false);
+    const auto next_pin = host->new_pairing_code();
+    auto [approved_type, token] = request(next_pin, true);
+    auto [replay_type, replay_error] = request(next_pin, true);
+    if (wrong_type != 'E' || !wrong_error.starts_with("Incorrect pairing code") ||
+        denied_type != 'E' || !denied_error.starts_with("The host declined") ||
+        approved_type != 'T' || token != pairing.substr(65) || replay_type != 'E' ||
+        !replay_error.starts_with("No active pairing code"))
+        throw std::runtime_error("Short pairing accepted incorrect, declined, or reused credentials.");
 }
 int self_test() {
     // Validate real TLS handshakes and framing, certificate pin rejection, and token comparison.
@@ -473,8 +655,9 @@ int self_test() {
             discovered = true;
     if (!discovered)
         throw std::runtime_error("Loopback discovery self-test failed");
-    std::cout
-        << "PASS: TLS 1.3 pinned pairing, 64 kB framing, wrong-pin rejection, UDP discovery\n";
+    short_pairing_test();
+    std::cout << "PASS: pinned pairing, four-digit approval and replay rejection, 64 kB framing, "
+                 "wrong-pin rejection, UDP discovery\n";
     return 0;
 }
 } // namespace lantern

@@ -241,6 +241,10 @@ Identity::~Identity() {
 bool constant_equal(const std::string& a, const std::string& b) {
     return a.size() == b.size() && CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
 }
+bool is_pairing_code(std::string_view code) {
+    return code.size() == 4 &&
+           std::all_of(code.begin(), code.end(), [](char digit) { return digit >= '0' && digit <= '9'; });
+}
 TlsConnection::TlsConnection(Socket s, Identity* server, const std::string& pairing) : socket_(s) {
     try {
         SSL_CTX* ctx =
@@ -256,14 +260,15 @@ TlsConnection::TlsConnection(Socket s, Identity* server, const std::string& pair
         if ((server ? SSL_accept(ssl_) : SSL_connect(ssl_)) != 1)
             throw std::runtime_error("TLS handshake failed");
         if (!server) {
-            auto colon = pairing.find(':');
-            if (colon != 64 || pairing.size() != 129 || !unhex(pairing.substr(0, 64)) ||
-                !unhex(pairing.substr(65)))
+            const auto pin = pairing.substr(0, 64);
+            if (pin.size() != 64 || !unhex(pin) ||
+                (pairing.size() != 64 &&
+                 (pairing.size() != 129 || pairing[64] != ':' || !unhex(pairing.substr(65)))))
                 throw std::runtime_error("Invalid pairing code");
             X509* c = SSL_get1_peer_certificate(ssl_);
             auto fp = cert_fingerprint(c);
             X509_free(c);
-            if (!constant_equal(fp, pairing.substr(0, 64)))
+            if (!constant_equal(fp, pin))
                 throw std::runtime_error("Host certificate does not match pairing code");
         }
         nonblocking(s, true);
@@ -276,6 +281,19 @@ TlsConnection::TlsConnection(Socket s, Identity* server, const std::string& pair
         socket_ = invalid_socket;
         throw;
     }
+}
+std::string TlsConnection::pairing_check() const {
+    constexpr char label[] = "EXPORTER-Lantern-Pairing-Confirmation";
+    std::array<uint8_t, 4> bytes{};
+    if (SSL_export_keying_material(ssl_, bytes.data(), bytes.size(), label, sizeof(label) - 1,
+                                   nullptr, 0, 0) != 1)
+        throw std::runtime_error("Could not create the pairing confirmation.");
+    auto check = hex(bytes);
+    for (auto& ch : check)
+        if (ch >= 'a' && ch <= 'f')
+            ch -= 'a' - 'A';
+    check.insert(4, "-");
+    return check;
 }
 TlsConnection::~TlsConnection() {
     SSL_free(ssl_);

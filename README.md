@@ -17,14 +17,16 @@ From this checkout:
 ```
 
 1. On the gaming PC, open the **Host** tab, choose a monitor, and click **Start hosting**.
-2. Click **Copy invite** once and send it privately to the client. After the
-   first connection Lantern remembers that host. On later visits, click
-   **Connect** with the pairing field empty. **Reset pairing** on the host
-   revokes existing invites and saved connections. **Forget saved host** clears
-   the client’s saved host.
-3. On the client, leave the default **Connect** tab open. Click **Paste invite**, then **Connect**. This works without
-   discovery. You can also use **Refresh hosts** or enter the host's IPv4 address
-   and the raw pairing code. One client is supported.
+2. On the host, click **New 4-digit code**. On the client, select the PC under
+   **Nearby hosts**, enter the code, then click **Connect**. Check that the same
+   match code appears on both PCs, then click **Allow** on the host. The
+   four-digit code expires after two minutes and is used once.
+3. After the first connection, select the PC in **Saved devices** and click
+   **Connect** with the pairing field empty. **Forget device** removes the
+   selected PC from this viewer. **Reset pairing** on the host revokes its
+   existing invites and saved connections. If discovery is unavailable, use
+   **Copy invite** on the host and **Paste invite** on the viewer. One client can
+   stream from a host at a time.
 4. Click the stream to capture gaming input. **F8** releases it; select F9 or
    F10 to change this. **Ctrl+Alt+Shift+Q** also releases it. **F11** toggles
    fullscreen. Focus loss and disconnect release all injected keys/buttons.

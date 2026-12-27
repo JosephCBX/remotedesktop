@@ -43,6 +43,37 @@ void forget_secret(const std::string& name) {
         throw std::runtime_error(
             "Windows Credential Manager could not remove the Lantern pairing.");
 }
+std::vector<std::pair<std::string, std::string>> list_secrets(const std::string& prefix) {
+    const auto filter = target(prefix) + L"*";
+    DWORD count = 0;
+    PCREDENTIALW* items = nullptr;
+    if (!CredEnumerateW(filter.c_str(), 0, &count, &items)) {
+        if (GetLastError() == ERROR_NOT_FOUND)
+            return {};
+        throw std::runtime_error("Windows Credential Manager could not list saved devices.");
+    }
+    std::vector<std::pair<std::string, std::string>> result;
+    try {
+        for (DWORD i = 0; i < count; ++i) {
+            const auto& item = *items[i];
+            const std::wstring key(item.TargetName);
+            const auto prefix_length = filter.size() - 1;
+            if (item.Type != CRED_TYPE_GENERIC || key.size() <= prefix_length ||
+                key.compare(0, prefix_length, filter, 0, prefix_length) != 0 ||
+                !item.CredentialBlobSize)
+                continue;
+            const auto suffix = key.substr(prefix_length);
+            result.emplace_back(std::string(suffix.begin(), suffix.end()),
+                                std::string(reinterpret_cast<const char*>(item.CredentialBlob),
+                                            item.CredentialBlobSize));
+        }
+    } catch (...) {
+        CredFree(items);
+        throw;
+    }
+    CredFree(items);
+    return result;
+}
 #elif defined(__APPLE__)
 static constexpr auto service = "dev.lantern.stream";
 std::optional<std::string> read_secret(const std::string& name) {

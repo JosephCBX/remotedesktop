@@ -8,6 +8,8 @@ struct Events {
     std::function<void(const std::string&)> status, pairing, statistics;
     std::function<void(bool)> connected;
     std::function<void(uint16_t)> listening;
+    std::function<void(uint64_t, const std::string&)> pairing_request;
+    std::function<void(const ConnectionDetails&)> device_paired;
 };
 class Engine {
     std::atomic<bool> stop_ = false;
@@ -17,10 +19,17 @@ class Engine {
     Hooks hooks_;
     Events events_;
     std::string csv_path_;
+    std::mutex pairing_mutex_;
+    std::string short_code_;
+    uint64_t code_expires_ = 0, pairing_request_ = 0;
+    unsigned code_attempts_ = 0;
+    std::optional<bool> pairing_approved_;
     void publish(std::shared_ptr<Media>);
     void session(TlsConnection&, bool host, Config, std::string token,
                  bool* ever_connected = nullptr, bool enforce_host_settings = false);
     void status(const std::string&);
+    void approve_new_device(TlsConnection&, const std::string& code);
+    std::string exchange_pairing_code(TlsConnection&, const std::string& code);
 
   public:
     Engine(Hooks hooks, Events events = {}, std::string csv_path = {})
@@ -28,7 +37,9 @@ class Engine {
     ~Engine() { stop(); }
     void host(Config, uint16_t port = 47990, bool loopback = false, bool remember = false);
     void connect(const std::string& ip, const std::string& pairing, Config, uint16_t port = 47990,
-                 bool reconnect = true);
+                 bool reconnect = true, const std::string& short_code = {});
+    std::string new_pairing_code();
+    void respond_to_pairing(uint64_t request, bool approved);
     void stop();
     void input(const InputState&, bool reliable);
     void native_decoded(double milliseconds);

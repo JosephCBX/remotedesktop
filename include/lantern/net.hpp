@@ -4,6 +4,7 @@
 #include <deque>
 #include <memory>
 #include <openssl/ssl.h>
+#include <string_view>
 
 namespace lantern {
 using Socket = intptr_t;
@@ -38,6 +39,7 @@ class TlsConnection {
     void send(char type, const std::string& body);
     // All SSL I/O happens in the session worker; callbacks only enqueue.
     std::vector<std::pair<char, std::string>> pump();
+    std::string pairing_check() const;
 };
 struct Discovered {
     std::string ip, name;
@@ -60,4 +62,5 @@ void discovery_server(std::atomic<bool>& stop, uint16_t port, bool loopback_only
                       const std::string& fingerprint = {});
 std::string local_addresses();
 bool constant_equal(const std::string&, const std::string&);
+bool is_pairing_code(std::string_view);
 } // namespace lantern
