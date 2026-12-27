@@ -12,5 +12,8 @@ class FreshCapture {
                  std::function<void(const std::string&)> error);
     ~FreshCapture();
     void start();
+#ifdef _WIN32
+    CursorPosition cursor_position() const;
+#endif
 };
 } // namespace lantern

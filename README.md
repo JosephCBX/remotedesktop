@@ -74,12 +74,13 @@ shows the full report. It updates about once per second. **Input channel RTT
 p95** is the round-trip time that 95% of input probes met or beat. Decode time
 is measured separately. Display, game and input processing also contribute to
 the time between a mouse movement and an onscreen response.
-**Virtual cursor only** is on by default and shows Lantern's locally drawn cursor during desktop
-capture. The Windows pointer returns when you release capture or leave the
-stream. The host's standard Windows cursor is excluded from video capture.
-Games that draw their own pointer into the frame can still show it. **Gaming
-input** uses relative mouse movement with the pointer hidden. Checking either
-mouse mode clears the other. Leave both unchecked to use the Windows pointer.
+**Virtual cursor only** is on by default and shows Lantern's local pointer
+during desktop capture. **Gaming input** uses relative mouse movement. With
+updated Windows builds on both PCs, it shows the host cursor's position while
+Windows reports it visible, including on the desktop and in menus. The
+cursor disappears when the host game hides it. Games that draw a cursor into
+their own video still show it in the stream. Checking either mouse mode clears
+the other. Leave both unchecked to use the viewer's Windows pointer.
 
 Allow the application through the OS firewall on your private LAN if needed.
 If discovery shows no hosts, try the invite first. If Lantern reports it cannot

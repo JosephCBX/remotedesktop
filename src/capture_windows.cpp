@@ -1,4 +1,5 @@
 #include "lantern/capture.hpp"
+#include "cursor_windows.hpp"
 #include <atomic>
 #include <dxgi1_2.h>
 #include <gst/app/gstappsrc.h>
@@ -22,6 +23,7 @@ struct FreshCapture::Impl {
     GstD3D11Device* device = nullptr;
     GstD3D11PoolAllocator* allocator = nullptr;
     ComPtr<IDXGIOutputDuplication> duplication;
+    RECT desktop_bounds{};
     std::atomic<bool> stop = false;
     std::thread worker;
     std::function<void(const std::string&)> error;
@@ -50,6 +52,9 @@ struct FreshCapture::Impl {
             }
             if (!output)
                 throw std::runtime_error("DXGI monitor index is unavailable");
+            DXGI_OUTPUT_DESC output_desc{};
+            checked(output->GetDesc(&output_desc), "Read DXGI monitor bounds");
+            desktop_bounds = output_desc.DesktopCoordinates;
             DXGI_ADAPTER_DESC1 adapter_desc{};
             selected->GetDesc1(&adapter_desc);
             device = gst_d3d11_device_new_for_adapter_luid(
@@ -202,5 +207,25 @@ FreshCapture::FreshCapture(const Config& c, GstElement* p,
 FreshCapture::~FreshCapture() = default;
 void FreshCapture::start() {
     impl_->worker = std::thread([this] { impl_->run(); });
+}
+CursorPosition FreshCapture::cursor_position() const {
+    CURSORINFO cursor{sizeof(cursor)};
+    const auto& bounds = impl_->desktop_bounds;
+    if (!GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING) ||
+        !PtInRect(&bounds, cursor.ptScreenPos))
+        return {};
+    auto shape = CursorShape::Arrow;
+    for (auto i = unsigned(CursorShape::Text); i < unsigned(CursorShape::Count); ++i) {
+        const auto candidate = static_cast<CursorShape>(i);
+        if (cursor.hCursor == system_cursor(candidate)) {
+            shape = candidate;
+            break;
+        }
+    }
+    return {uint16_t(MulDiv(cursor.ptScreenPos.x - bounds.left, 65535,
+                           std::max(1L, bounds.right - bounds.left - 1))),
+            uint16_t(MulDiv(cursor.ptScreenPos.y - bounds.top, 65535,
+                           std::max(1L, bounds.bottom - bounds.top - 1))),
+            shape};
 }
 } // namespace lantern

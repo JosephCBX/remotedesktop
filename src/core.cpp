@@ -61,6 +61,30 @@ static uint64_t get(std::span<const uint8_t> b, size_t& p, unsigned n) {
         v = (v << 8) | b[p++];
     return v;
 }
+Bytes CursorUpdate::encode() const {
+    Bytes result;
+    result.reserve(14);
+    result.push_back('C');
+    put(result, sequence, 8);
+    result.push_back(static_cast<uint8_t>(position.shape));
+    put(result, position.x, 2);
+    put(result, position.y, 2);
+    return result;
+}
+std::optional<CursorUpdate> CursorUpdate::decode(std::span<const uint8_t> bytes) {
+    if (bytes.size() != 14 || bytes[0] != 'C' ||
+        bytes[9] >= static_cast<uint8_t>(CursorShape::Count))
+        return {};
+    size_t offset = 1;
+    CursorUpdate update;
+    update.sequence = get(bytes, offset, 8);
+    if (!update.sequence)
+        return {};
+    update.position.shape = static_cast<CursorShape>(bytes[offset++]);
+    update.position.x = uint16_t(get(bytes, offset, 2));
+    update.position.y = uint16_t(get(bytes, offset, 2));
+    return update;
+}
 Bytes InputState::encode() const {
     Bytes b;
     b.reserve(80);

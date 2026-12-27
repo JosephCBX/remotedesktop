@@ -15,6 +15,7 @@ struct Hooks {
     std::function<void(const InputDelta&)> inject;
     std::function<void(GstSample*)> video;
     std::function<void(int, int)> video_size;
+    std::function<void(CursorPosition)> cursor;
 };
 class Media {
     Config config_;
@@ -40,6 +41,14 @@ class Media {
     std::optional<double> baseline_input_rtt_;
     std::atomic<uint64_t> input_probe_ = 0;
     std::atomic<double> latest_input_rtt_ = -1;
+#ifdef _WIN32
+    std::atomic<bool> cursor_requested_ = false;
+    std::atomic<uint64_t> received_cursor_ = 0;
+    uint64_t next_cursor_check_ = 0, last_cursor_send_ = 0, cursor_sequence_ = 0;
+    std::optional<CursorPosition> last_cursor_;
+    void update_cursor(uint64_t now);
+    bool send_cursor_packet(std::span<const uint8_t>);
+#endif
     int active_bitrate_ = 0;
     unsigned healthy_intervals_ = 0;
     bool gates_open_ = false;

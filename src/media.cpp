@@ -380,6 +380,22 @@ void Media::attach_channel(GstWebRTCDataChannel* ch) {
 void Media::receive_input(GstWebRTCDataChannel* ch, GBytes* bytes) {
     gsize n = 0;
     auto* data = static_cast<const uint8_t*>(g_bytes_get_data(bytes, &n));
+#ifdef _WIN32
+    if (ch == motion_ && n == 1 && data[0] == 'V') {
+        if (host_ && config_.gaming)
+            cursor_requested_ = true;
+        return;
+    }
+    if (!host_ && hooks_.cursor && ch == motion_ && n == 14 && data[0] == 'C') {
+        const auto update = CursorUpdate::decode({data, n});
+        std::lock_guard lock(input_mutex_);
+        if (update && update->sequence > received_cursor_) {
+            received_cursor_ = update->sequence;
+            hooks_.cursor(update->position);
+        }
+        return;
+    }
+#endif
     if (n == 9 && data[0] == 'P' && ch == motion_) {
         uint64_t stamp = 0;
         for (unsigned i = 1; i < n; ++i)
@@ -420,6 +436,44 @@ void Media::receive_input(GstWebRTCDataChannel* ch, GBytes* bytes) {
     ++input_packets;
     input_latency.add(double(now_us() - start) / 1000.);
 }
+#ifdef _WIN32
+bool Media::send_cursor_packet(std::span<const uint8_t> packet) {
+    std::lock_guard lock(channel_mutex_);
+    if (!motion_)
+        return false;
+    GstWebRTCDataChannelState state;
+    guint64 buffered = 0;
+    g_object_get(motion_, "ready-state", &state, "buffered-amount", &buffered, nullptr);
+    if (state != GST_WEBRTC_DATA_CHANNEL_STATE_OPEN || buffered > 4096)
+        return false;
+    auto* bytes = g_bytes_new(packet.data(), packet.size());
+    const bool sent = gst_webrtc_data_channel_send_data_full(motion_, bytes, nullptr);
+    g_bytes_unref(bytes);
+    return sent;
+}
+void Media::update_cursor(uint64_t now) {
+    if (!config_.gaming || now < next_cursor_check_)
+        return;
+    if (!host_) {
+        if (hooks_.cursor && !received_cursor_) {
+            next_cursor_check_ = now + 250000;
+            constexpr std::array<uint8_t, 1> request{'V'};
+            send_cursor_packet(request);
+        }
+        return;
+    }
+    if (!fresh_capture_ || !cursor_requested_)
+        return;
+    next_cursor_check_ = now + 16667;
+    const auto position = fresh_capture_->cursor_position();
+    if (last_cursor_ == position && now - last_cursor_send_ < 250000)
+        return;
+    if (send_cursor_packet(CursorUpdate{++cursor_sequence_, position}.encode())) {
+        last_cursor_ = position;
+        last_cursor_send_ = now;
+    }
+}
+#endif
 void Media::probe_input() {
     if (host_)
         return;
@@ -716,6 +770,10 @@ void Media::tick() {
         if (hooks_.inject && key_receiver_.expired(now_us()))
             hooks_.inject(key_receiver_.release());
     }
+#ifdef _WIN32
+    if (config_.gaming && (host_ ? cursor_requested_.load() : bool(hooks_.cursor)))
+        update_cursor(now_us());
+#endif
     auto* bus = gst_element_get_bus(pipeline_);
     while (auto* msg =
                gst_bus_pop_filtered(bus, GstMessageType(GST_MESSAGE_ERROR | GST_MESSAGE_EOS))) {

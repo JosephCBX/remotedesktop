@@ -59,6 +59,20 @@ int main() {
         b = s.encode();
         b[74] = 2;
         check(!InputState::decode(b), "reject invalid mode");
+        const CursorUpdate cursor{0x0102030405060708ULL, {0xabcd, 0x1234, CursorShape::Hand}};
+        auto cursor_bytes = cursor.encode();
+        check(cursor_bytes == Bytes{'C', 1, 2, 3, 4, 5, 6, 7, 8, uint8_t(CursorShape::Hand),
+                                    0xab, 0xcd, 0x12, 0x34}, "cursor wire format");
+        auto received_cursor = CursorUpdate::decode(cursor_bytes);
+        check(received_cursor && received_cursor->sequence == cursor.sequence &&
+                  received_cursor->position == cursor.position, "cursor wire round trip");
+        cursor_bytes[9] = uint8_t(CursorShape::Count);
+        check(!CursorUpdate::decode(cursor_bytes), "reject unknown cursor shape");
+        cursor_bytes.pop_back();
+        check(!CursorUpdate::decode(cursor_bytes), "reject truncated cursor update");
+        const auto hidden_cursor = CursorUpdate::decode(CursorUpdate{9, {}}.encode());
+        check(hidden_cursor && hidden_cursor->position.shape == CursorShape::Hidden,
+              "hidden cursor update");
         InputReceiver r;
         auto d = r.accept(s, 100);
         check(d && d->x == -123 && d->pressed[0] == 16, "initial input");

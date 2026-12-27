@@ -1,6 +1,7 @@
 #include "lantern/app.hpp"
 #include "lantern/keymap.hpp"
 #include "lantern/preferences.hpp"
+#include "cursor_windows.hpp"
 #include "windows_update.hpp"
 #include <algorithm>
 #include <charconv>
@@ -122,6 +123,7 @@ struct Update {
     std::vector<Discovered> nearby;
     std::optional<ConnectionDetails> connection;
     uint64_t session = 0;
+    CursorPosition cursor;
 };
 struct SavedHost {
     ConnectionDetails connection;
@@ -175,7 +177,12 @@ class WindowApp {
     int cursor_hides = 0;
     SIZE video_size{};
     POINT cursor_position{};
+    CursorPosition host_cursor;
+    CursorShape drawn_cursor = CursorShape::Hidden;
+    POINT cursor_hotspot{1, 1};
+    HCURSOR cursor_image = nullptr;
     bool cursor_visible = false;
+    static constexpr int cursor_size = 32;
     static constexpr COLORREF cursor_key = RGB(255, 0, 255);
     RECT windowed{};
     uint64_t last_heartbeat = 0;
@@ -343,6 +350,7 @@ class WindowApp {
         EnableWindow(GetDlgItem(main, ID_CONNECT), !connected);
         EnableWindow(GetDlgItem(main, ID_DISCONNECT), connected);
         if (!connected) {
+            host_cursor = {};
             unlock();
             have_statistics = false;
             host_statistics.clear();
@@ -445,7 +453,7 @@ class WindowApp {
         return DefSubclassProc(window, msg, w, l);
     }
     static LRESULT CALLBACK paint_cursor(HWND window, UINT msg, WPARAM w, LPARAM l,
-                                         UINT_PTR subclass, DWORD_PTR) {
+                                         UINT_PTR subclass, DWORD_PTR context) {
         switch (msg) {
         case WM_NCHITTEST:
             return HTTRANSPARENT;
@@ -456,13 +464,19 @@ class WindowApp {
             const auto dc = BeginPaint(window, &paint);
             SetBkColor(dc, cursor_key);
             ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &paint.rcPaint, L"", 0, nullptr);
-            const POINT arrow[]{{1, 1}, {1, 19}, {6, 15}, {9, 22}, {12, 21},
-                                {9, 14}, {16, 14}};
-            const auto old_pen = SelectObject(dc, GetStockObject(BLACK_PEN));
-            const auto old_brush = SelectObject(dc, GetStockObject(WHITE_BRUSH));
-            Polygon(dc, arrow, int(std::size(arrow)));
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
+            const auto* app = reinterpret_cast<WindowApp*>(context);
+            if (app->cursor_image) {
+                DrawIconEx(dc, 0, 0, app->cursor_image, cursor_size, cursor_size, 0, nullptr,
+                           DI_NORMAL);
+            } else {
+                const POINT arrow[]{{1, 1}, {1, 19}, {6, 15}, {9, 22}, {12, 21},
+                                    {9, 14}, {16, 14}};
+                const auto old_pen = SelectObject(dc, GetStockObject(BLACK_PEN));
+                const auto old_brush = SelectObject(dc, GetStockObject(WHITE_BRUSH));
+                Polygon(dc, arrow, int(std::size(arrow)));
+                SelectObject(dc, old_brush);
+                SelectObject(dc, old_pen);
+            }
             EndPaint(window, &paint);
             return 0;
         }
@@ -1058,6 +1072,11 @@ class WindowApp {
         hooks.video_size = [this](int width, int height) {
             PostMessageW(stream, WM_APP + 2, WPARAM(width), LPARAM(height));
         };
+        hooks.cursor = [this](CursorPosition cursor) {
+            Update update{11, {}};
+            update.cursor = cursor;
+            post_session_update(std::move(update));
+        };
         Events events;
         events.status = [this](const auto& s) { update(0, s); };
         events.pairing = [this](const auto& s) { update(1, s); };
@@ -1083,9 +1102,9 @@ class WindowApp {
         }
         virtual_cursor = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"",
-            WS_POPUP, 0, 0, 24, 26, stream, nullptr, GetModuleHandleW(nullptr), nullptr);
+            WS_POPUP, 0, 0, cursor_size, cursor_size, stream, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (virtual_cursor) {
-            SetWindowSubclass(virtual_cursor, paint_cursor, 1, 0);
+            SetWindowSubclass(virtual_cursor, paint_cursor, 1, reinterpret_cast<DWORD_PTR>(this));
             SetLayeredWindowAttributes(virtual_cursor, cursor_key, 0, LWA_COLORKEY);
         } else {
             EnableWindow(cursor_option, FALSE);
@@ -1135,10 +1154,7 @@ class WindowApp {
     }
     void unlock() {
         input_active = desktop_position = false;
-        if (cursor_visible) {
-            ShowWindow(virtual_cursor, SW_HIDE);
-            cursor_visible = false;
-        }
+        hide_stream_cursor();
         if (captured) {
             captured = false;
             ClipCursor(nullptr);
@@ -1173,6 +1189,58 @@ class WindowApp {
         return rect;
     }
     bool draws_cursor() const { return captured && !input.gaming; }
+    void hide_stream_cursor() {
+        if (cursor_visible) {
+            ShowWindow(virtual_cursor, SW_HIDE);
+            cursor_visible = false;
+        }
+    }
+    void draw_stream_cursor(POINT screen, CursorShape shape) {
+        if (!virtual_cursor || (cursor_visible && screen.x == cursor_position.x &&
+                                screen.y == cursor_position.y && drawn_cursor == shape))
+            return;
+        if (drawn_cursor != shape) {
+            drawn_cursor = shape;
+            cursor_image = system_cursor(shape);
+            cursor_hotspot = {1, 1};
+            ICONINFO icon{};
+            if (cursor_image && GetIconInfo(cursor_image, &icon)) {
+                BITMAP bitmap{};
+                if (GetObjectW(icon.hbmColor ? icon.hbmColor : icon.hbmMask,
+                               sizeof(bitmap), &bitmap)) {
+                    const auto height = icon.hbmColor ? bitmap.bmHeight : bitmap.bmHeight / 2;
+                    cursor_hotspot = {
+                        MulDiv(int(icon.xHotspot), cursor_size, std::max(1L, bitmap.bmWidth)),
+                        MulDiv(int(icon.yHotspot), cursor_size, std::max(1L, height))};
+                }
+                if (icon.hbmColor)
+                    DeleteObject(icon.hbmColor);
+                if (icon.hbmMask)
+                    DeleteObject(icon.hbmMask);
+            }
+            InvalidateRect(virtual_cursor, nullptr, FALSE);
+        }
+        SetWindowPos(virtual_cursor, HWND_TOP, screen.x - cursor_hotspot.x,
+                     screen.y - cursor_hotspot.y, 0, 0,
+                     SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        cursor_position = screen;
+        cursor_visible = true;
+    }
+    void show_host_cursor() {
+        if (!input_active || !input.gaming)
+            return;
+        if (host_cursor.shape == CursorShape::Hidden || !IsWindowVisible(stream) || IsIconic(stream)) {
+            hide_stream_cursor();
+            return;
+        }
+        const auto rect = viewport();
+        if (rect.right <= rect.left || rect.bottom <= rect.top)
+            return;
+        POINT point{rect.left + MulDiv(host_cursor.x, rect.right - rect.left - 1, 65535),
+                    rect.top + MulDiv(host_cursor.y, rect.bottom - rect.top - 1, 65535)};
+        ClientToScreen(stream, &point);
+        draw_stream_cursor(point, host_cursor.shape);
+    }
     void confine_pointer() {
         auto rect = input.gaming ? RECT{} : viewport();
         if (input.gaming)
@@ -1194,13 +1262,8 @@ class WindowApp {
         input.absolute_y = uint16_t(std::clamp(
             MulDiv(point.y - rect.top, 65535, std::max(1L, rect.bottom - rect.top - 1)), 0, 65535));
         desktop_position = true;
-        if (draws_cursor() &&
-            (!cursor_visible || screen.x != cursor_position.x || screen.y != cursor_position.y)) {
-            SetWindowPos(virtual_cursor, HWND_TOP, screen.x - 1, screen.y - 1, 0, 0,
-                         SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
-            cursor_position = screen;
-            cursor_visible = true;
-        }
+        if (draws_cursor())
+            draw_stream_cursor(screen, CursorShape::Hidden);
     }
     void lock() {
         if (!client_connected || input_active)
@@ -1223,7 +1286,9 @@ class WindowApp {
                 ++cursor_hides;
             } while (ShowCursor(FALSE) >= 0);
         }
-        if (!input.gaming)
+        if (input.gaming)
+            show_host_cursor();
+        else
             desktop_pointer();
     }
     void raw(LPARAM l) {
@@ -1541,6 +1606,8 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 app->confine_pointer();
                 if (app->draws_cursor())
                     app->desktop_pointer();
+                else
+                    app->show_host_cursor();
             }
             return 0;
         case WM_WINDOWPOSCHANGED:
@@ -1551,6 +1618,8 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
                     app->confine_pointer();
                     if (app->draws_cursor())
                         app->desktop_pointer();
+                    else
+                        app->show_host_cursor();
                 }
             }
             break;
@@ -1567,7 +1636,7 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
             return 1;
         }
         case WM_SETCURSOR:
-            if (app->draws_cursor() && LOWORD(l) == HTCLIENT) {
+            if (app->captured && LOWORD(l) == HTCLIENT) {
                 SetCursor(nullptr);
                 return TRUE;
             }
@@ -1717,6 +1786,9 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
             app->finish_update_check(std::move(u->text), {});
         } else if (u->type == 10) {
             app->finish_update_check({}, u->text);
+        } else if (u->type == 11) {
+            app->host_cursor = u->cursor;
+            app->show_host_cursor();
         }
         return 0;
     }

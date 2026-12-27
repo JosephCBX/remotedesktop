@@ -42,6 +42,20 @@ struct InputDelta {
     bool move_absolute = false;
     uint16_t absolute_x = 0, absolute_y = 0;
 };
+enum class CursorShape : uint8_t {
+    Hidden, Arrow, Text, Hand, Wait, Crosshair, ResizeHorizontal, ResizeVertical, Move, Count
+};
+struct CursorPosition {
+    uint16_t x = 0, y = 0;
+    CursorShape shape = CursorShape::Hidden;
+    bool operator==(const CursorPosition&) const = default;
+};
+struct CursorUpdate {
+    uint64_t sequence = 0;
+    CursorPosition position;
+    Bytes encode() const;
+    static std::optional<CursorUpdate> decode(std::span<const uint8_t>);
+};
 class InputReceiver {
     InputState previous_{};
     uint64_t received_at_ = 0;
