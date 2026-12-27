@@ -321,6 +321,8 @@ void Engine::host(Config c, uint16_t port, bool loopback, bool remember) {
         close_socket(listener);
         if (discovery.joinable())
             discovery.join();
+        if (events_.hosting_ended)
+            events_.hosting_ended();
     });
 }
 void Engine::connect(const std::string& ip, const std::string& pairing, Config c, uint16_t port,

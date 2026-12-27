@@ -2,13 +2,23 @@
 
 A native C++20 LAN game streaming prototype with hosting and playback on Windows
 and Apple Silicon Macs. No browser engine, accounts, relay, external signaling
-service, or internet connection is needed at runtime.
+service, or internet connection is needed for streaming.
 
 Windows and macOS pass encrypted loopback video, audio, and input-message tests.
 See [validation](docs/validation.md) for the measured results and remaining
 end-to-end tests.
 
-## Run the current Windows build
+## Install on Windows
+
+Run `Lantern-Windows-x64-Setup.exe`, then open **Lantern** from the Start menu.
+Setup installs for the current Windows user. To uninstall it, use **Settings →
+Apps → Installed apps**. Saved PCs and stream settings carry over from the
+portable build under the same Windows account.
+
+Lantern checks for an update when it opens and daily while it stays open.
+**Check for updates** checks on demand. If a newer release is available,
+Lantern asks before opening its official installer download. Run the downloaded
+installer to update the existing installation.
 
 From this checkout:
 
@@ -38,13 +48,11 @@ the same LAN as the client. Windows Credential Manager and macOS Keychain store
 pairing information. Saved hosts can be rediscovered by certificate fingerprint
 if their device address or port changes and LAN discovery is available.
 
-Connection settings are independent of host settings. On Windows, **Ultra low
-delay** selects 720p60, H.264, 8 Mbps maximum and a 2 ms network buffer. Try it on
-a stable wired connection. If it stutters, try **Low delay · 6 ms** at the same
-resolution and bitrate. **Performance** selects 1080p60, H.264, 12 Mbps maximum
-and a 6 ms network buffer. **Balanced quality** matches the Windows display running
-the launcher and selects 60 FPS, H.264, and a 12 ms buffer. It starts at up to
-24 Mbps for 1080p or 36 Mbps for 1440p. **Native (host)** streams at the source
+Connection settings are independent of host settings. On Windows, set
+resolution, frame rate, codec, bitrate, and network buffer under **Stream
+settings**. The initial settings are **Match this display**, 60 FPS, H.264, and
+a 12 ms buffer, with a bitrate cap of 24 Mbps at 1080p or 36 Mbps at 1440p.
+**Native (host)** streams at the source
 monitor's resolution. For a 1080p viewer and a 1440p host, **Match this display**
 lets the host GPU downscale before encoding. Balanced and Smooth Wi-Fi use
 timed frame presentation on Windows. Smooth Wi-Fi uses a 24 ms network buffer.
@@ -52,17 +60,21 @@ If the connection still stutters, try
 720p60 at 8 Mbps to reduce traffic and GPU work. With **Adaptive** enabled,
 Lantern uses measured video packet loss and input-channel round trips to trim
 the bitrate on an uneven link. The bitrate entry is the maximum. Reconnect
-after changing stream or input settings.
+after changing negotiated stream settings. Windows saves the stream settings
+as you change them and restores them the next time you open Lantern.
 
-The statistics view reports input-channel round-trip time separately from
-decode time and frame interval. A round trip measures a message going to the
-host and back. The display, game and input processing also contribute to the
-time between an actual mouse movement and an onscreen response.
-**Virtual cursor only** shows Lantern's locally drawn cursor during desktop
+**Statistics** starts off by default. With it checked, the top-left corner of the connected Windows stream
+shows viewer statistics. The scrollable panel at the bottom of the launcher
+shows the full report. It updates about once per second. **Input channel RTT
+p95** is the round-trip time that 95% of input probes met or beat. Decode time
+is measured separately. Display, game and input processing also contribute to
+the time between a mouse movement and an onscreen response.
+**Virtual cursor only** is on by default and shows Lantern's locally drawn cursor during desktop
 capture. The Windows pointer returns when you release capture or leave the
 stream. The host's standard Windows cursor is excluded from video capture.
 Games that draw their own pointer into the frame can still show it. **Gaming
-input** uses relative mouse movement with the pointer hidden.
+input** uses relative mouse movement with the pointer hidden. Checking either
+mouse mode clears the other. Leave both unchecked to use the Windows pointer.
 
 Allow the application through the OS firewall on your private LAN if needed.
 If discovery shows no hosts, try the invite first. If Lantern reports it cannot
@@ -109,6 +121,23 @@ The TLS test requires permission to use localhost sockets. No admin rights,
 drivers, or background service are needed to run Lantern. `SendInput` respects
 Windows integrity levels and applications may reject injected input. Lantern
 does not bypass anti-cheat or OS protections.
+
+### Package a Windows release
+
+Set the version in `CMakeLists.txt`, build Lantern, then package with Inno Setup.
+
+```powershell
+python tools/package_windows.py --output out/Lantern-Windows-Payload
+.\tools\package_windows_installer.ps1 -Payload out/Lantern-Windows-Payload
+```
+
+The packaging script accepts `-Compiler` for a custom `ISCC.exe` location.
+Publish `Lantern-Windows-x64-Setup.exe` and `lantern-windows-version.txt` together
+on a public GitHub Release tagged with `v` and the exact build version, such as
+`v0.2.0`. Mark that release as latest. For a private source repository, set
+`-DLANTERN_WINDOWS_RELEASE_REPO=OWNER/REPO` in CMake to use a separate public
+repository for the release assets. The update check does not require GitHub
+credentials.
 
 ## Run the macOS app
 

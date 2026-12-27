@@ -8,6 +8,7 @@ struct Events {
     std::function<void(const std::string&)> status, pairing, statistics;
     std::function<void(bool)> connected;
     std::function<void(uint16_t)> listening;
+    std::function<void()> hosting_ended;
     std::function<void(uint64_t, const std::string&)> pairing_request;
     std::function<void(const ConnectionDetails&)> device_paired;
 };
