@@ -111,6 +111,8 @@ enum {
     ID_FORGET_HOST,
     ID_VIRTUAL_CURSOR,
     ID_CHECK_UPDATES,
+    ID_TRAY_OPEN,
+    ID_TRAY_QUIT,
     ID_TABS
 };
 struct Update {
@@ -132,6 +134,9 @@ class WindowApp {
     static constexpr UINT_PTR settings_timer = 2;
     static constexpr UINT_PTR update_timer = 3;
     static constexpr UINT update_interval_ms = 24 * 60 * 60 * 1000;
+    static constexpr UINT tray_message = WM_APP + 4;
+    static constexpr UINT reopen_message = WM_APP + 5;
+    static constexpr auto window_class = L"LanternNative";
     HWND stream_stats = nullptr, main = nullptr, stream = nullptr, status = nullptr,
          stats = nullptr, pair = nullptr, ip = nullptr, code = nullptr, hosts = nullptr,
          saved_hosts = nullptr, approval = nullptr,
@@ -149,6 +154,8 @@ class WindowApp {
     std::thread discover_worker;
     std::thread update_worker;
     bool checking_updates = false, update_requested = false, closing = false;
+    UINT taskbar_created = 0;
+    bool tray_registered = false, tray_version_4 = false;
     std::string available_update, offered_update;
     bool discovering = false, joining = false, input_active = false, desktop_position = false;
     bool hosting = false;
@@ -177,6 +184,109 @@ class WindowApp {
     static constexpr auto saved_prefix = "saved-device/";
     std::optional<Page> building_page;
     std::array<std::vector<HWND>, 2> page_controls;
+    NOTIFYICONDATAW tray_icon() const {
+        NOTIFYICONDATAW icon{};
+        icon.cbSize = sizeof(icon);
+        icon.hWnd = main;
+        icon.uID = 1;
+        return icon;
+    }
+    bool add_tray_icon() {
+        if (tray_registered)
+            return true;
+        auto icon = tray_icon();
+        icon.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
+        icon.uCallbackMessage = tray_message;
+        icon.hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(main, GCLP_HICONSM));
+        if (!icon.hIcon)
+            icon.hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(main, GCLP_HICON));
+        wcscpy_s(icon.szTip, std::size(icon.szTip), L"Lantern");
+        tray_registered = Shell_NotifyIconW(NIM_ADD, &icon) != FALSE;
+        if (tray_registered) {
+            icon.uVersion = NOTIFYICON_VERSION_4;
+            tray_version_4 = Shell_NotifyIconW(NIM_SETVERSION, &icon) != FALSE;
+        }
+        return tray_registered;
+    }
+    void restore_window() {
+        if (closing)
+            return;
+        ShowWindow(main, IsIconic(main) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(main);
+    }
+    void hide_to_tray() {
+        flush_stream_settings();
+        if (add_tray_icon())
+            ShowWindow(main, SW_HIDE);
+        else
+            SetWindowTextW(status, L"The Windows tray is unavailable. Lantern is still open.");
+    }
+    void recreate_tray_icon() {
+        tray_registered = false;
+        if (!closing && !add_tray_icon() && !IsWindowVisible(main))
+            restore_window();
+    }
+    void quit() {
+        if (closing)
+            return;
+        closing = true;
+        if (tray_registered) {
+            auto icon = tray_icon();
+            Shell_NotifyIconW(NIM_DELETE, &icon);
+            tray_registered = false;
+        }
+        flush_stream_settings();
+        unlock();
+        if (engine)
+            engine->stop();
+        DestroyWindow(stream);
+        DestroyWindow(main);
+    }
+    void tray_action(WPARAM location, LPARAM message) {
+        if (closing)
+            return;
+        const auto event = tray_version_4 ? LOWORD(message) : UINT(message);
+        if (event == NIN_SELECT || event == NIN_KEYSELECT ||
+            (!tray_version_4 && event == WM_LBUTTONDBLCLK)) {
+            restore_window();
+            return;
+        }
+        if (event != WM_CONTEXTMENU && (tray_version_4 || event != WM_RBUTTONUP))
+            return;
+        auto menu = CreatePopupMenu();
+        if (!menu)
+            return;
+        AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, L"Open Lantern");
+        AppendMenuW(menu, MF_STRING, ID_CHECK_UPDATES, L"Check for updates");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, L"Quit Lantern");
+        SetMenuDefaultItem(menu, ID_TRAY_OPEN, FALSE);
+        POINT point{GET_X_LPARAM(location), GET_Y_LPARAM(location)};
+        if (!tray_version_4 || (point.x == -1 && point.y == -1))
+            GetCursorPos(&point);
+        SetForegroundWindow(main);
+        const auto selection = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                                               point.x, point.y, 0, main, nullptr);
+        DestroyMenu(menu);
+        PostMessageW(main, WM_NULL, 0, 0);
+        switch (selection) {
+        case ID_TRAY_OPEN:
+            restore_window();
+            break;
+        case ID_CHECK_UPDATES:
+            restore_window();
+            check_updates(true);
+            break;
+        case ID_TRAY_QUIT:
+            quit();
+            break;
+        default: {
+            auto icon = tray_icon();
+            Shell_NotifyIconW(NIM_SETFOCUS, &icon);
+            break;
+        }
+        }
+    }
     HWND control(const wchar_t* cls, const wchar_t* label, int x, int y, int w, int h, int id = 0,
                  DWORD style = 0) {
         if (std::wstring_view(cls) == L"BUTTON" && (style & BS_TYPEMASK) == BS_PUSHBUTTON)
@@ -1465,7 +1575,17 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
         }
         return DefWindowProcW(h, msg, w, l);
     }
+    if (app->taskbar_created && msg == app->taskbar_created) {
+        app->recreate_tray_icon();
+        return 0;
+    }
     switch (msg) {
+    case WindowApp::tray_message:
+        app->tray_action(w, l);
+        return 0;
+    case WindowApp::reopen_message:
+        app->restore_window();
+        return 0;
     case WM_DRAWITEM: {
         const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(l);
         if (item.CtlType == ODT_BUTTON) {
@@ -1635,11 +1755,13 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
         return 1;
     }
     case WM_CLOSE:
-        app->closing = true;
-        app->flush_stream_settings();
-        app->unlock();
-        app->engine->stop();
-        DestroyWindow(h);
+        app->hide_to_tray();
+        return 0;
+    case WM_QUERYENDSESSION:
+        return TRUE;
+    case WM_ENDSESSION:
+        if (w)
+            app->quit();
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -1648,16 +1770,34 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, msg, w, l);
 }
 int native_app() {
+    const std::unique_ptr<void, decltype(&CloseHandle)> instance_mutex(
+        CreateMutexW(nullptr, FALSE, L"Local\\Lantern.Stream.Desktop"), CloseHandle);
+    const auto mutex_error = GetLastError();
+    if (instance_mutex && mutex_error == ERROR_ALREADY_EXISTS) {
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            if (auto running = FindWindowW(WindowApp::window_class, L"Lantern")) {
+                DWORD process = 0;
+                GetWindowThreadProcessId(running, &process);
+                if (process)
+                    AllowSetForegroundWindow(process);
+                PostMessageW(running, WindowApp::reopen_message, 0, 0);
+                break;
+            }
+            Sleep(20);
+        }
+        return 0;
+    }
     SetCurrentProcessExplicitAppUserModelID(L"Lantern.Stream");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     INITCOMMONCONTROLSEX init{sizeof(init), ICC_BAR_CLASSES | ICC_TAB_CLASSES};
     InitCommonControlsEx(&init);
     WindowApp instance;
+    instance.taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     app = &instance;
     WNDCLASSEXW cls{sizeof(cls)};
     cls.lpfnWndProc = procedure;
     cls.hInstance = GetModuleHandleW(nullptr);
-    cls.lpszClassName = L"LanternNative";
+    cls.lpszClassName = WindowApp::window_class;
     cls.hCursor = LoadCursor(nullptr, IDC_ARROW);
     cls.hIcon = LoadIconW(cls.hInstance, MAKEINTRESOURCEW(101));
     cls.hIconSm = static_cast<HICON>(LoadImageW(
@@ -1680,6 +1820,7 @@ int native_app() {
     DwmSetWindowAttribute(instance.main, 20, &dark, sizeof(dark));
     DwmSetWindowAttribute(instance.stream, 20, &dark, sizeof(dark));
     instance.initialize();
+    instance.add_tray_icon();
     ShowWindow(instance.main, SW_SHOW);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

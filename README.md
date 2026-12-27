@@ -15,6 +15,11 @@ Setup installs for the current Windows user. To uninstall it, use **Settings →
 Apps → Installed apps**. Saved PCs and stream settings carry over from the
 portable build under the same Windows account.
 
+Closing the main window keeps Lantern running in the Windows notification area.
+Open it again from the Lantern tray icon or the Start menu. Right-click the
+tray icon and choose **Quit Lantern** to stop hosting and exit. Closing only
+the stream window disconnects the viewer.
+
 Lantern checks for an update when it opens and daily while it stays open.
 **Check for updates** checks on demand. If a newer release is available,
 Lantern asks before opening its official installer download. Run the downloaded
