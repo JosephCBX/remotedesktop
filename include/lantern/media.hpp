@@ -14,6 +14,7 @@ struct Hooks {
     std::function<void(const std::string&)> status;
     std::function<void(const InputDelta&)> inject;
     std::function<void(GstSample*)> video;
+    std::function<void(int, int)> video_size;
 };
 class Media {
     Config config_;

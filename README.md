@@ -40,8 +40,13 @@ Connection settings are independent of host settings. On Windows, **Ultra low
 delay** selects 720p60, H.264, 8 Mbps maximum and a 2 ms network buffer. Try it on
 a stable wired connection. If it stutters, try **Low delay · 6 ms** at the same
 resolution and bitrate. **Performance** selects 1080p60, H.264, 12 Mbps maximum
-and a 6 ms network buffer. **Balanced** uses 12 ms of buffering and **Smooth Wi-Fi** uses
-24 ms. Start with Ethernet if possible. If the connection still stutters, try
+and a 6 ms network buffer. **Balanced quality** matches the Windows display running
+the launcher and selects 60 FPS, H.264, and a 12 ms buffer. It starts at up to
+24 Mbps for 1080p or 36 Mbps for 1440p. **Native (host)** streams at the source
+monitor's resolution. For a 1080p viewer and a 1440p host, **Match this display**
+lets the host GPU downscale before encoding. Balanced and Smooth Wi-Fi use
+timed frame presentation on Windows. Smooth Wi-Fi uses a 24 ms network buffer.
+If the connection still stutters, try
 720p60 at 8 Mbps to reduce traffic and GPU work. With **Adaptive** enabled,
 Lantern uses measured video packet loss and input-channel round trips to trim
 the bitrate on an uneven link. The bitrate entry is the maximum. Reconnect
@@ -51,8 +56,11 @@ The statistics view reports input-channel round-trip time separately from
 decode time and frame interval. A round trip measures a message going to the
 host and back. The display, game and input processing also contribute to the
 time between an actual mouse movement and an onscreen response.
-The cursor is visible in desktop mode. **Gaming input (hide pointer)** enables
-relative mouse movement for games that use it.
+**Virtual cursor only** shows Lantern's locally drawn cursor during desktop
+capture. The Windows pointer returns when you release capture or leave the
+stream. The host's standard Windows cursor is excluded from video capture.
+Games that draw their own pointer into the frame can still show it. **Gaming
+input** uses relative mouse movement with the pointer hidden.
 
 Allow the application through the OS firewall on your private LAN if needed.
 If discovery shows no hosts, try the invite first. If Lantern reports it cannot
@@ -147,7 +155,7 @@ ditto -c -k --keepParent out/macos-release/Lantern.app out/macos-release/Lantern
 
 * Gaming capture: DXGI `AcquireNextFrame`, fresh desktop presentations only,
   pooled D3D11 textures, one GPU copy to release the duplication surface promptly.
-* Desktop capture: GStreamer's DXGI source, including cursor composition.
+* Desktop capture: GStreamer's DXGI source with cursor composition disabled.
 * D3D11 GPU scaling/color conversion to NV12, hardware H.264/H.265/AV1 encoding
   when the driver actually exposes the requested codec. No software fallback.
 * NVENC uses no B-frames/lookahead, an ultra-low-latency tune and small VBV.

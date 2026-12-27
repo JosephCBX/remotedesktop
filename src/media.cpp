@@ -582,8 +582,15 @@ void Media::incoming_pad(GstPad* pad) {
 #ifdef _WIN32
         branch += "d3d11" + config_.codec + "dec name=decoder ! " + queue("render_queue") + " ! " +
                   std::string(hooks_.headless ? "fakesink name=video_sink sync=false"
-                                              : "d3d11videosink name=video_sink sync=false "
-                                                "qos=true enable-navigation-events=false");
+                                              : "d3d11videosink name=video_sink qos=true "
+                                                "enable-navigation-events=false ");
+        if (!hooks_.headless) {
+            if (config_.jitter_ms >= 12)
+                branch += "sync=true processing-deadline=0 max-lateness=" +
+                          std::to_string(GST_SECOND / config_.fps);
+            else
+                branch += "sync=false";
+        }
 #elif defined(__APPLE__)
         if (hooks_.headless)
             branch += "vtdec_hw name=decoder ! " + queue("render_queue") +
@@ -620,6 +627,34 @@ void Media::incoming_pad(GstPad* pad) {
         if (hooks_.video_handle && GST_IS_VIDEO_OVERLAY(video_sink_))
             gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(video_sink_),
                                                 hooks_.video_handle);
+        if (!hooks_.headless && config_.jitter_ms >= 12)
+            setting(video_sink_, "sampling-method", "anisotropic");
+        if (hooks_.video_size) {
+            auto* sink_pad = gst_element_get_static_pad(video_sink_, "sink");
+            gst_pad_add_probe(
+                sink_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                +[](GstPad*, GstPadProbeInfo* info, gpointer user) {
+                    auto* event = GST_PAD_PROBE_INFO_EVENT(info);
+                    if (GST_EVENT_TYPE(event) == GST_EVENT_CAPS) {
+                        GstCaps* caps = nullptr;
+                        gst_event_parse_caps(event, &caps);
+                        const auto* format = gst_caps_get_structure(caps, 0);
+                        int width, height, par_n = 1, par_d = 1;
+                        if (gst_structure_get_int(format, "width", &width) &&
+                            gst_structure_get_int(format, "height", &height)) {
+                            gst_structure_get_fraction(format, "pixel-aspect-ratio", &par_n,
+                                                       &par_d);
+                            guint display_n, display_d;
+                            if (gst_video_calculate_display_ratio(&display_n, &display_d, width,
+                                                                 height, par_n, par_d, 1, 1))
+                                static_cast<Media*>(user)->hooks_.video_size(display_n, display_d);
+                        }
+                    }
+                    return GST_PAD_PROBE_OK;
+                },
+                this, nullptr);
+            gst_object_unref(sink_pad);
+        }
 #elif defined(__APPLE__)
         if (!hooks_.headless)
             g_signal_connect(video_sink_, "new-sample",

@@ -102,6 +102,8 @@ enum {
     ID_FORGET_HOST,
     ID_FAST_PROFILE,
     ID_ULTRA_PROFILE,
+    ID_BALANCED_PROFILE,
+    ID_VIRTUAL_CURSOR,
     ID_TABS
 };
 struct Update {
@@ -117,10 +119,12 @@ class WindowApp {
          monitor = nullptr, audio = nullptr, gaming = nullptr, overlay = nullptr,
          release_key = nullptr, network_buffer = nullptr, host_fps = nullptr,
          host_bitrate = nullptr, host_audio = nullptr, startup = nullptr, adaptive = nullptr;
-    HWND tabs = nullptr;
+    HWND tabs = nullptr, virtual_cursor = nullptr, cursor_option = nullptr;
     HFONT font = nullptr, title_font = nullptr, section_font = nullptr;
-    HBRUSH background = CreateSolidBrush(RGB(18, 21, 26)),
-           field = CreateSolidBrush(RGB(30, 35, 43));
+    HBRUSH background = CreateSolidBrush(RGB(14, 18, 29)),
+           field = CreateSolidBrush(RGB(29, 38, 57)),
+           header = CreateSolidBrush(RGB(22, 29, 48)),
+           accent = CreateSolidBrush(RGB(165, 178, 255));
     std::unique_ptr<Engine> engine;
     std::thread discover_worker;
     bool discovering = false, joining = false, input_active = false, desktop_position = false;
@@ -130,6 +134,10 @@ class WindowApp {
     InputState input;
     bool captured = false, client_connected = false, fullscreen = false;
     int cursor_hides = 0;
+    SIZE video_size{};
+    POINT cursor_position{};
+    bool cursor_visible = false;
+    static constexpr COLORREF cursor_key = RGB(255, 0, 255);
     RECT windowed{};
     uint64_t last_heartbeat = 0;
     std::vector<Discovered> discovered;
@@ -171,7 +179,7 @@ class WindowApp {
     void draw_tab(const DRAWITEMSTRUCT& item) {
         RECT box = item.rcItem;
         const bool selected = int(item.itemID) == TabCtrl_GetCurSel(tabs);
-        FillRect(item.hDC, &box, selected ? field : background);
+        FillRect(item.hDC, &box, selected ? field : header);
         SetBkMode(item.hDC, TRANSPARENT);
         SetTextColor(item.hDC, selected ? RGB(243, 249, 248) : RGB(174, 183, 198));
         auto previous_font = SelectObject(item.hDC, section_font);
@@ -180,9 +188,7 @@ class WindowApp {
         SelectObject(item.hDC, previous_font);
         if (selected) {
             const RECT underline{box.left + 8, box.bottom - 3, box.right - 8, box.bottom - 1};
-            auto accent = CreateSolidBrush(RGB(97, 211, 180));
             FillRect(item.hDC, &underline, accent);
-            DeleteObject(accent);
             if (GetFocus() == tabs) {
                 InflateRect(&box, -4, -4);
                 DrawFocusRect(item.hDC, &box);
@@ -200,7 +206,7 @@ class WindowApp {
             const auto dc = BeginPaint(window, &paint);
             RECT bounds{};
             GetClientRect(window, &bounds);
-            FillRect(dc, &bounds, view->background);
+            FillRect(dc, &bounds, view->header);
             const int count = TabCtrl_GetItemCount(window);
             for (int index = 0; index < count; ++index) {
                 DRAWITEMSTRUCT item{};
@@ -222,18 +228,46 @@ class WindowApp {
         }
         return DefSubclassProc(window, msg, w, l);
     }
+    static LRESULT CALLBACK paint_cursor(HWND window, UINT msg, WPARAM w, LPARAM l,
+                                         UINT_PTR subclass, DWORD_PTR) {
+        switch (msg) {
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            const auto dc = BeginPaint(window, &paint);
+            SetBkColor(dc, cursor_key);
+            ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &paint.rcPaint, L"", 0, nullptr);
+            const POINT arrow[]{{1, 1}, {1, 19}, {6, 15}, {9, 22}, {12, 21},
+                                {9, 14}, {16, 14}};
+            const auto old_pen = SelectObject(dc, GetStockObject(BLACK_PEN));
+            const auto old_brush = SelectObject(dc, GetStockObject(WHITE_BRUSH));
+            Polygon(dc, arrow, int(std::size(arrow)));
+            SelectObject(dc, old_brush);
+            SelectObject(dc, old_pen);
+            EndPaint(window, &paint);
+            return 0;
+        }
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(window, paint_cursor, subclass);
+            break;
+        }
+        return DefSubclassProc(window, msg, w, l);
+    }
     void draw_button(const DRAWITEMSTRUCT& item) {
         const bool primary = item.CtlID == ID_CONNECT || item.CtlID == ID_HOST ||
                              item.CtlID == ID_PASTE_INVITE || item.CtlID == ID_COPY;
         const bool disabled = item.itemState & ODS_DISABLED;
         const bool pressed = item.itemState & ODS_SELECTED;
-        const COLORREF fill = disabled  ? RGB(30, 35, 43)
-                              : primary ? (pressed ? RGB(28, 104, 94) : RGB(36, 125, 111))
-                                        : (pressed ? RGB(47, 55, 70) : RGB(35, 42, 54));
+        const COLORREF fill = disabled  ? RGB(29, 38, 57)
+                              : primary ? (pressed ? RGB(127, 147, 241) : RGB(165, 178, 255))
+                                        : (pressed ? RGB(53, 64, 97) : RGB(34, 44, 68));
         FillRect(item.hDC, &item.rcItem, background);
         auto brush = CreateSolidBrush(fill);
         auto pen =
-            CreatePen(PS_SOLID, 1, primary && !disabled ? RGB(87, 168, 149) : RGB(61, 72, 88));
+            CreatePen(PS_SOLID, 1, primary && !disabled ? RGB(185, 195, 255) : RGB(66, 80, 113));
         auto previous_brush = SelectObject(item.hDC, brush);
         auto previous_pen = SelectObject(item.hDC, pen);
         const RECT box = item.rcItem;
@@ -243,7 +277,9 @@ class WindowApp {
         DeleteObject(pen);
         DeleteObject(brush);
         SetBkMode(item.hDC, TRANSPARENT);
-        SetTextColor(item.hDC, disabled ? RGB(151, 159, 172) : RGB(250, 252, 255));
+        SetTextColor(item.hDC, disabled  ? RGB(151, 159, 172)
+                              : primary ? RGB(15, 23, 54)
+                                        : RGB(243, 246, 255));
         auto previous_font = SelectObject(item.hDC, font);
         wchar_t caption[100]{};
         GetWindowTextW(item.hwndItem, caption, int(std::size(caption)));
@@ -271,10 +307,26 @@ class WindowApp {
     void update(int type, const std::string& s) {
         PostMessageW(main, WM_APP + 1, 0, reinterpret_cast<LPARAM>(new Update{type, s}));
     }
+    SIZE display_resolution() const {
+        MONITORINFO info{sizeof(info)};
+        if (!GetMonitorInfoW(MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST), &info))
+            return {1920, 1080};
+        const auto& rect = info.rcMonitor;
+        const LONG width = rect.right - rect.left, height = rect.bottom - rect.top;
+        if (width <= 0 || height <= 0)
+            return {1920, 1080};
+        const double scale = std::min({1.0, 3840.0 / width, 2160.0 / height});
+        return {std::max(160L, LONG(width * scale) & ~1L),
+                std::max(64L, LONG(height * scale) & ~1L)};
+    }
     Config config() {
         Config c;
         auto r = text(resolution);
-        if (r == "Native") {
+        if (r == "Match this display") {
+            auto size = display_resolution();
+            c.width = size.cx;
+            c.height = size.cy;
+        } else if (r == "Native (host)") {
             c.width = c.height = 0;
         } else {
             auto p = r.find('x');
@@ -353,11 +405,13 @@ class WindowApp {
         control(L"BUTTON", L"Forget saved host", 624, 301, 166, 36, ID_FORGET_HOST, WS_TABSTOP);
 
         section(L"Stream settings", 365);
+        control(L"BUTTON", L"Balanced quality", 359, 360, 148, 33, ID_BALANCED_PROFILE, WS_TABSTOP);
         control(L"BUTTON", L"Performance", 516, 360, 122, 33, ID_FAST_PROFILE, WS_TABSTOP);
         control(L"BUTTON", L"Ultra low delay", 647, 360, 143, 33, ID_ULTRA_PROFILE, WS_TABSTOP);
         label(L"Resolution", 26, 404);
-        resolution = combo({L"1280x720", L"1920x1080", L"2560x1440", L"3840x2160", L"Native"}, 1,
-                           26, 429, 220, ID_RESOLUTION);
+        resolution = combo({L"1280x720", L"1920x1080", L"2560x1440", L"3840x2160",
+                            L"Match this display", L"Native (host)"},
+                           4, 26, 429, 220, ID_RESOLUTION);
         label(L"FPS", 270, 404, 124);
         fps = combo({L"30", L"60", L"90", L"120", L"144", L"165", L"180", L"240"}, 1, 270, 429, 110,
                     ID_FPS);
@@ -371,8 +425,10 @@ class WindowApp {
         slider =
             control(TRACKBAR_CLASSW, L"", 180, 466, 352, 32, ID_BITRATE, TBS_NOTICKS | WS_TABSTOP);
         SendMessageW(slider, TBM_SETRANGE, TRUE, MAKELPARAM(5, 500));
-        SendMessageW(slider, TBM_SETPOS, TRUE, 20);
-        bitrate = control(L"EDIT", L"20", 558, 467, 94, 28, ID_BITRATE, ES_NUMBER | WS_TABSTOP);
+        const auto rate = balanced_bitrate();
+        SendMessageW(slider, TBM_SETPOS, TRUE, rate);
+        bitrate = control(L"EDIT", std::to_wstring(rate).c_str(), 558, 467, 94, 28,
+                          ID_BITRATE, ES_NUMBER | WS_TABSTOP);
         adaptive =
             control(L"BUTTON", L"Adaptive", 670, 466, 120, 28, 0, BS_AUTOCHECKBOX | WS_TABSTOP);
         SendMessageW(adaptive, BM_SETCHECK, BST_CHECKED, 0);
@@ -380,11 +436,14 @@ class WindowApp {
         audio = control(L"BUTTON", L"System audio", 26, 510, 150, 28, ID_AUDIO,
                         BS_AUTOCHECKBOX | WS_TABSTOP);
         SendMessageW(audio, BM_SETCHECK, BST_CHECKED, 0);
-        gaming = control(L"BUTTON", L"Gaming input (hide pointer)", 181, 510, 212, 28, ID_GAMING,
+        gaming = control(L"BUTTON", L"Gaming input", 181, 510, 136, 28, ID_GAMING,
                          BS_AUTOCHECKBOX | WS_TABSTOP);
-        overlay = control(L"BUTTON", L"Statistics", 412, 510, 125, 28, ID_OVERLAY,
+        cursor_option = control(L"BUTTON", L"Virtual cursor only", 324, 510, 207, 28,
+                                ID_VIRTUAL_CURSOR, BS_AUTOCHECKBOX | WS_TABSTOP);
+        overlay = control(L"BUTTON", L"Statistics", 26, 545, 125, 28, ID_OVERLAY,
                           BS_AUTOCHECKBOX | WS_TABSTOP);
         SendMessageW(overlay, BM_SETCHECK, BST_CHECKED, 0);
+        label(L"Virtual cursor uses desktop input.", 181, 548, 350);
         label(L"Release mouse", 558, 512, 130);
         release_key = combo({L"F8", L"F9", L"F10"}, 0, 690, 510, 100, ID_RELEASE);
         building_page.reset();
@@ -427,9 +486,9 @@ class WindowApp {
         section_font = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                    DEFAULT_PITCH, L"Segoe UI");
-        auto title = control(L"STATIC", L"Lantern", 26, 15, 300, 40);
+        auto title = control(L"STATIC", L"Lantern", 80, 15, 300, 40);
         SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(title_font), TRUE);
-        label(L"Game streaming over your local network", 26, 58, 680);
+        label(L"Game streaming over your local network", 80, 56, 680);
         tabs = control(WC_TABCONTROLW, L"", 24, 94, 768, 41, ID_TABS,
                        TCS_OWNERDRAWFIXED | TCS_FIXEDWIDTH | WS_TABSTOP);
         SetWindowSubclass(tabs, paint_tabs, 1, reinterpret_cast<DWORD_PTR>(this));
@@ -445,15 +504,18 @@ class WindowApp {
         create_host_page();
         TabCtrl_SetCurSel(tabs, 0);
         select_page();
-        status = control(L"STATIC", L"Ready. Select a host or paste an invite.", 26, 553, 764, 40);
+        status = control(L"STATIC", L"Ready. Select a host or paste an invite.", 26, 594, 764, 30);
         stats = control(
             L"EDIT",
             L"Statistics appear when a stream connects.\r\n"
             L"Click the stream to capture input. F11 toggles fullscreen. F8 releases the mouse.",
-            26, 596, 764, 75, 0, ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_TABSTOP);
+            26, 628, 764, 75, 0, ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_TABSTOP);
         Hooks hooks;
         hooks.video_handle = reinterpret_cast<uintptr_t>(stream);
         hooks.inject = native_inject;
+        hooks.video_size = [this](int width, int height) {
+            PostMessageW(stream, WM_APP + 2, WPARAM(width), LPARAM(height));
+        };
         Events events;
         events.status = [this](const auto& s) { update(0, s); };
         events.pairing = [this](const auto& s) { update(1, s); };
@@ -466,8 +528,19 @@ class WindowApp {
                             1050, 138, stream, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(stream_stats, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         SetLayeredWindowAttributes(stream_stats, 0, 220, LWA_ALPHA);
+        virtual_cursor = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"",
+            WS_POPUP, 0, 0, 24, 26, stream, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (virtual_cursor) {
+            SetWindowSubclass(virtual_cursor, paint_cursor, 1, 0);
+            SetLayeredWindowAttributes(virtual_cursor, cursor_key, 0, LWA_COLORKEY);
+        } else {
+            EnableWindow(cursor_option, FALSE);
+        }
         SetTimer(main, 1, 20, nullptr);
         try {
+            if (auto saved = read_secret("virtual-cursor"); saved && *saved == "1")
+                SendMessageW(cursor_option, BM_SETCHECK, BST_CHECKED, 0);
             if (auto stored = read_secret("host-settings")) {
                 auto settings = Config::parse(*stored);
                 auto rate = std::to_wstring(settings.fps);
@@ -492,6 +565,15 @@ class WindowApp {
         }
         command(ID_DISCOVER);
     }
+    int balanced_bitrate() const {
+        const auto size = display_resolution();
+        const auto pixels = size.cx * size.cy;
+        if (pixels <= 1280 * 720)
+            return 12;
+        if (pixels <= 1920 * 1080)
+            return 24;
+        return pixels <= 2560 * 1440 ? 36 : 50;
+    }
     bool held(unsigned usage) { return (input.keys[usage / 8] & (1 << (usage % 8))) != 0; }
     void transmit(bool reliable) {
         ++input.sequence;
@@ -499,6 +581,10 @@ class WindowApp {
     }
     void unlock() {
         input_active = desktop_position = false;
+        if (cursor_visible) {
+            ShowWindow(virtual_cursor, SW_HIDE);
+            cursor_visible = false;
+        }
         if (captured) {
             captured = false;
             ClipCursor(nullptr);
@@ -514,6 +600,54 @@ class WindowApp {
         if (engine)
             transmit(true);
     }
+    RECT viewport() const {
+        RECT rect{};
+        GetClientRect(stream, &rect);
+        if (video_size.cx <= 0 || video_size.cy <= 0 || rect.right <= 0 || rect.bottom <= 0)
+            return rect;
+        const LONG width = rect.right;
+        const LONG height = rect.bottom;
+        if (int64_t(width) * video_size.cy > int64_t(height) * video_size.cx) {
+            const LONG fitted = MulDiv(height, video_size.cx, video_size.cy);
+            rect.left = (width - fitted) / 2;
+            rect.right = rect.left + fitted;
+        } else {
+            const LONG fitted = MulDiv(width, video_size.cy, video_size.cx);
+            rect.top = (height - fitted) / 2;
+            rect.bottom = rect.top + fitted;
+        }
+        return rect;
+    }
+    bool draws_cursor() const { return captured && !input.gaming; }
+    void confine_pointer() {
+        auto rect = input.gaming ? RECT{} : viewport();
+        if (input.gaming)
+            GetClientRect(stream, &rect);
+        POINT points[] = {{rect.left, rect.top}, {rect.right, rect.bottom}};
+        MapWindowPoints(stream, nullptr, points, 2);
+        rect = {points[0].x, points[0].y, points[1].x, points[1].y};
+        ClipCursor(&rect);
+    }
+    void desktop_pointer() {
+        POINT screen{};
+        if (!GetCursorPos(&screen))
+            return;
+        auto point = screen;
+        ScreenToClient(stream, &point);
+        const auto rect = viewport();
+        input.absolute_x = uint16_t(std::clamp(
+            MulDiv(point.x - rect.left, 65535, std::max(1L, rect.right - rect.left - 1)), 0, 65535));
+        input.absolute_y = uint16_t(std::clamp(
+            MulDiv(point.y - rect.top, 65535, std::max(1L, rect.bottom - rect.top - 1)), 0, 65535));
+        desktop_position = true;
+        if (draws_cursor() &&
+            (!cursor_visible || screen.x != cursor_position.x || screen.y != cursor_position.y)) {
+            SetWindowPos(virtual_cursor, HWND_TOP, screen.x - 1, screen.y - 1, 0, 0,
+                         SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+            cursor_position = screen;
+            cursor_visible = true;
+        }
+    }
     void lock() {
         if (!client_connected || input_active)
             return;
@@ -526,19 +660,17 @@ class WindowApp {
             return;
         }
         input_active = true;
-        if (input.gaming) {
+        if (input.gaming || (virtual_cursor &&
+                             SendMessageW(cursor_option, BM_GETCHECK, 0, 0) == BST_CHECKED)) {
             captured = true;
-            RECT rect;
-            GetClientRect(stream, &rect);
-            POINT points[] = {{rect.left, rect.top}, {rect.right, rect.bottom}};
-            MapWindowPoints(stream, nullptr, points, 2);
-            rect = {points[0].x, points[0].y, points[1].x, points[1].y};
-            ClipCursor(&rect);
+            confine_pointer();
             SetCapture(stream);
             do {
                 ++cursor_hides;
             } while (ShowCursor(FALSE) >= 0);
         }
+        if (!input.gaming)
+            desktop_pointer();
     }
     void raw(LPARAM l) {
         if (!input_active || !client_connected || GetFocus() != stream)
@@ -595,18 +727,8 @@ class WindowApp {
                 input.wheel += SHORT(m.usButtonData);
             if (m.usButtonFlags & RI_MOUSE_HWHEEL)
                 input.horizontal_wheel += SHORT(m.usButtonData);
-            if (!input.gaming) {
-                desktop_position = true;
-                POINT p;
-                GetCursorPos(&p);
-                ScreenToClient(stream, &p);
-                RECT rc;
-                GetClientRect(stream, &rc);
-                input.absolute_x =
-                    uint16_t(std::clamp(p.x * 65535 / std::max(1L, rc.right), 0L, 65535L));
-                input.absolute_y =
-                    uint16_t(std::clamp(p.y * 65535 / std::max(1L, rc.bottom), 0L, 65535L));
-            }
+            if (!input.gaming)
+                desktop_pointer();
             transmit(false);
             if (buttons)
                 transmit(true);
@@ -693,6 +815,7 @@ class WindowApp {
                 pending_connection = details;
                 input = InputState{};
                 input.gaming = c.gaming;
+                video_size = {};
                 host_pairing.clear();
                 SetWindowTextW(pair, L"Start hosting to create an invite.");
                 EnableWindow(GetDlgItem(main, ID_COPY), FALSE);
@@ -700,19 +823,23 @@ class WindowApp {
                 break;
             }
             case ID_FAST_PROFILE:
-            case ID_ULTRA_PROFILE: {
+            case ID_ULTRA_PROFILE:
+            case ID_BALANCED_PROFILE: {
                 const bool ultra = id == ID_ULTRA_PROFILE;
-                SendMessageW(resolution, CB_SETCURSEL, ultra ? 0 : 1, 0);
+                const bool balanced = id == ID_BALANCED_PROFILE;
+                const int rate = balanced ? balanced_bitrate() : ultra ? 8 : 12;
+                SendMessageW(resolution, CB_SETCURSEL, balanced ? 4 : ultra ? 0 : 1, 0);
                 SendMessageW(fps, CB_SETCURSEL, 1, 0);
                 SendMessageW(codec, CB_SETCURSEL, 0, 0);
-                SendMessageW(network_buffer, CB_SETCURSEL, ultra ? 0 : 1, 0);
-                SendMessageW(slider, TBM_SETPOS, TRUE, ultra ? 8 : 12);
-                SetWindowTextW(bitrate, ultra ? L"8" : L"12");
+                SendMessageW(network_buffer, CB_SETCURSEL, balanced ? 2 : ultra ? 0 : 1, 0);
+                SendMessageW(slider, TBM_SETPOS, TRUE, rate);
+                SetWindowTextW(bitrate, std::to_wstring(rate).c_str());
                 SendMessageW(adaptive, BM_SETCHECK, BST_CHECKED, 0);
                 SetWindowTextW(
                     status,
-                    ultra ? L"Ultra low delay selected. Reconnect to use 720p60 and a 2 ms buffer."
-                          : L"Performance preset applied. Select Connect to use it.");
+                    balanced ? L"Balanced quality set to this display at 60 FPS. Connect to apply."
+                    : ultra ? L"Ultra low delay selected. Reconnect to use 720p60 and a 2 ms buffer."
+                            : L"Performance preset applied. Select Connect to use it.");
                 break;
             }
             case ID_COPY: {
@@ -778,6 +905,14 @@ class WindowApp {
                 break;
             case ID_GAMING:
                 unlock();
+                EnableWindow(cursor_option, virtual_cursor &&
+                                 SendMessageW(gaming, BM_GETCHECK, 0, 0) != BST_CHECKED);
+                break;
+            case ID_VIRTUAL_CURSOR:
+                unlock();
+                save_secret("virtual-cursor",
+                            SendMessageW(cursor_option, BM_GETCHECK, 0, 0) == BST_CHECKED ? "1"
+                                                                                       : "0");
                 break;
             case ID_OVERLAY: {
                 bool show = SendMessageW(overlay, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -800,6 +935,8 @@ class WindowApp {
         DeleteObject(section_font);
         DeleteObject(background);
         DeleteObject(field);
+        DeleteObject(header);
+        DeleteObject(accent);
     }
 };
 static WindowApp* app = nullptr;
@@ -818,6 +955,24 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case WM_LBUTTONDOWN:
             app->lock();
             return 0;
+        case WM_APP + 2:
+            app->video_size = {LONG(w), LONG(l)};
+            if (app->captured) {
+                app->confine_pointer();
+                if (app->draws_cursor())
+                    app->desktop_pointer();
+            }
+            return 0;
+        case WM_WINDOWPOSCHANGED:
+            if (app->captured) {
+                const auto* position = reinterpret_cast<const WINDOWPOS*>(l);
+                if (!(position->flags & SWP_NOMOVE) || !(position->flags & SWP_NOSIZE)) {
+                    app->confine_pointer();
+                    if (app->draws_cursor())
+                        app->desktop_pointer();
+                }
+            }
+            break;
         case WM_KILLFOCUS:
             app->unlock();
             return 0;
@@ -833,6 +988,12 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
             FillRect(reinterpret_cast<HDC>(w), &r, app->background);
             return 1;
         }
+        case WM_SETCURSOR:
+            if (app->draws_cursor() && LOWORD(l) == HTCLIENT) {
+                SetCursor(nullptr);
+                return TRUE;
+            }
+            break;
         }
         return DefWindowProcW(h, msg, w, l);
     }
@@ -892,7 +1053,8 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
             SetWindowTextW(app->stats, wide(u->text).c_str());
             SetWindowTextW(app->stream_stats, wide(u->text).c_str());
             if (SendMessageW(app->overlay, BM_GETCHECK, 0, 0) == BST_CHECKED)
-                SetWindowPos(app->stream_stats, HWND_TOP, 10, 10, 1050, 138, SWP_SHOWWINDOW);
+                SetWindowPos(app->stream_stats, HWND_TOP, 10, 10, 1050, 138,
+                             SWP_SHOWWINDOW | SWP_NOACTIVATE);
         } else if (u->type == 3) {
             app->client_connected = app->joining && u->text == "1";
             if (app->client_connected) {
@@ -944,7 +1106,16 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_CTLCOLORLISTBOX: {
         auto dc = reinterpret_cast<HDC>(w);
         SetTextColor(dc, RGB(222, 228, 237));
-        SetBkColor(dc, msg == WM_CTLCOLORSTATIC ? RGB(18, 21, 26) : RGB(30, 35, 43));
+        if (msg == WM_CTLCOLORSTATIC) {
+            RECT bounds{};
+            GetWindowRect(reinterpret_cast<HWND>(l), &bounds);
+            MapWindowPoints(nullptr, h, reinterpret_cast<POINT*>(&bounds), 2);
+            if (bounds.top < 140) {
+                SetBkColor(dc, RGB(22, 29, 48));
+                return reinterpret_cast<LRESULT>(app->header);
+            }
+        }
+        SetBkColor(dc, msg == WM_CTLCOLORSTATIC ? RGB(14, 18, 29) : RGB(29, 38, 57));
         return reinterpret_cast<LRESULT>(msg == WM_CTLCOLORSTATIC ? app->background : app->field);
     }
     case WM_ERASEBKGND: {
@@ -952,7 +1123,13 @@ static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
         GetClientRect(h, &r);
         auto dc = reinterpret_cast<HDC>(w);
         FillRect(dc, &r, app->background);
-        for (const LONG y : {140, 350, 544}) {
+        const RECT header{0, 0, r.right, 140};
+        FillRect(dc, &header, app->header);
+        const RECT mark{27, 25, 65, 66};
+        FillRect(dc, &mark, app->field);
+        for (const RECT bar : {RECT{36, 48, 40, 57}, RECT{44, 41, 48, 57}, RECT{52, 34, 56, 57}})
+            FillRect(dc, &bar, app->accent);
+        for (const LONG y : {140, 350, 583}) {
             const RECT line{26, y, 790, y + 1};
             FillRect(dc, &line, app->field);
         }
@@ -983,7 +1160,7 @@ int native_app() {
     RegisterClassW(&cls);
     constexpr DWORD main_style =
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT window_size{0, 0, 816, 688};
+    RECT window_size{0, 0, 816, 720};
     AdjustWindowRectEx(&window_size, main_style, FALSE, 0);
     instance.main =
         CreateWindowExW(0, cls.lpszClassName, L"Lantern", main_style, CW_USEDEFAULT, CW_USEDEFAULT,
